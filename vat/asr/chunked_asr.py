@@ -52,13 +52,43 @@ _EMPTY_CHUNK_MAX_RETRIES = 2     # 空 chunk 结果最大重试次数（重试�
 
 
 def _get_available_gpu_count() -> int:
-    """获取可用 GPU 数量"""
+    """Count healthy GPUs within the current CUDA visibility boundary."""
+    return len(_get_visible_gpu_ids())
+
+
+def _get_visible_gpu_ids() -> List[int]:
+    """Return physical GPU ids allowed for chunk workers.
+
+    ``CUDA_VISIBLE_DEVICES`` changes CUDA's logical numbering inside a child
+    process. The worker therefore receives the physical id from the parent
+    before setting its one-device visibility mask.
+    """
+    from ..utils.gpu import get_visible_gpu_ids
+    return get_visible_gpu_ids()
+
+
+def _select_worker_gpu_ids(gpu_ids: List[int], min_free_memory_mb: int) -> List[int]:
+    """Skip visibly occupied GPUs before spawning long-lived ASR workers.
+
+    A worker still performs its own check because memory can change between
+    this probe and model loading. If the probe itself is unavailable, retain
+    the original IDs so the worker-level gate remains the authoritative
+    fail-safe instead of silently falling back to CPU.
+    """
     try:
-        from ..utils.gpu import get_available_gpus
-        gpus = get_available_gpus()
-        return len(gpus)
+        from ..utils.gpu import check_gpu_free_memory
     except Exception:
-        return 0
+        return list(gpu_ids)
+
+    eligible = []
+    for gpu_id in gpu_ids:
+        try:
+            if check_gpu_free_memory(gpu_id, min_free_memory_mb):
+                eligible.append(gpu_id)
+        except Exception as exc:
+            logger.warning("GPU %s 显存预探测失败，保留 worker: %s", gpu_id, exc)
+            return list(gpu_ids)
+    return eligible or list(gpu_ids)
 
 
 def _gpu_worker_loop(
@@ -86,15 +116,27 @@ def _gpu_worker_loop(
         language: 转录语言
         min_free_memory_mb: 加载模型所需的最低空闲显存 (MB)
     """
-    # 设置 CUDA_VISIBLE_DEVICES：子进程隔离，不影响主进程
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    
     # 子进程中重新初始化 logger（propagate=False 防止向父 logger 传播导致重复输出）
     from ..utils.logger import setup_logger as _setup_logger
     worker_logger = _setup_logger(f"chunked_asr.gpu{gpu_id}")
     worker_logger.propagate = False
     worker_logger.info(f"Worker GPU {gpu_id} 启动")
     
+    # Bind once before CUDA init; OOM model reloads keep this worker's UUID mask.
+    try:
+        from ..utils.gpu import set_cuda_visible_devices
+        set_cuda_visible_devices(gpu_id)
+    except Exception as e:
+        worker_logger.error(f"GPU {gpu_id} 绑定失败: {e}")
+        result_queue.put({
+            'chunk_idx': -1,
+            'segments': [],
+            'error': str(e),
+            'fatal': True,
+            'gpu_id': gpu_id,
+        })
+        return
+
     asr_model = None
     
     while True:
@@ -507,8 +549,19 @@ class ChunkedASR:
             for i, temp_file in enumerate(temp_files):
                 chunk_queue.put((i, temp_file, 0))
             
-            # 4. 为每个 GPU 启动一个 worker 进程
-            active_gpu_count = min(gpu_count, total_chunks)
+            # 4. 为每个可见的物理 GPU 启动一个 worker 进程。
+            # UUID establishes the physical identity even when CUDA omits or
+            # reorders devices; workers must retain the parent's restrictions.
+            visible_gpu_ids = _get_visible_gpu_ids()
+            if len(visible_gpu_ids) < gpu_count:
+                raise RuntimeError(
+                    "可见 GPU 列表与探测数量不一致: "
+                    f"ids={visible_gpu_ids}, count={gpu_count}"
+                )
+            worker_gpu_ids = _select_worker_gpu_ids(
+                visible_gpu_ids, min_free_memory_mb
+            )
+            active_gpu_count = min(len(worker_gpu_ids), total_chunks)
             
             if callback:
                 callback(0, f"开始多 GPU 并行转录 ({active_gpu_count} GPUs, {total_chunks} chunks)")
@@ -519,18 +572,18 @@ class ChunkedASR:
                 f"min_free_memory_mb={min_free_memory_mb}"
             )
             
-            for gpu_idx in range(active_gpu_count):
+            for gpu_id in worker_gpu_ids[:active_gpu_count]:
                 p = ctx.Process(
                     target=_gpu_worker_loop,
                     args=(
-                        gpu_idx,
+                        gpu_id,
                         chunk_queue,
                         result_queue,
                         init_kwargs,
                         language,
                         min_free_memory_mb,
                     ),
-                    name=f"asr-worker-gpu{gpu_idx}",
+                    name=f"asr-worker-gpu{gpu_id}",
                 )
                 p.start()
                 workers.append(p)

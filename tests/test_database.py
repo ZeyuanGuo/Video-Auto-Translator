@@ -181,6 +181,56 @@ class TestTaskCRUD:
         task = db.get_task("v1", TaskStep.DOWNLOAD)
         assert task.status == TaskStatus.COMPLETED
 
+    @pytest.mark.parametrize("terminal_status", [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.SKIPPED])
+    def test_terminal_status_persists_completed_at(self, db, terminal_status):
+        _add_video(db, "v_terminal")
+        db.add_task(Task(video_id="v_terminal", step=TaskStep.DOWNLOAD, status=TaskStatus.PENDING))
+        db.update_task_status(
+            "v_terminal",
+            TaskStep.DOWNLOAD,
+            terminal_status,
+            error_message="failed" if terminal_status == TaskStatus.FAILED else None,
+        )
+        task = db.get_task("v_terminal", TaskStep.DOWNLOAD)
+        assert task.completed_at is not None
+
+    @pytest.mark.parametrize('status', [TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.SKIPPED])
+    def test_first_status_update_sets_timestamp(self, db, status):
+        _add_video(db, 'first-update')
+        db.update_task_status('first-update', TaskStep.DOWNLOAD, status)
+        task = db.get_task('first-update', TaskStep.DOWNLOAD)
+        if status == TaskStatus.RUNNING:
+            assert task.started_at is not None
+            assert task.completed_at is None
+        else:
+            assert task.completed_at is not None
+
+    @pytest.mark.parametrize('status', [TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.SKIPPED])
+    def test_add_task_sets_status_timestamp(self, db, status):
+        _add_video(db, 'direct-insert')
+        db.add_task(Task(video_id='direct-insert', step=TaskStep.DOWNLOAD, status=status))
+        task = db.get_task('direct-insert', TaskStep.DOWNLOAD)
+        assert (task.started_at if status == TaskStatus.RUNNING else task.completed_at) is not None
+
+    def test_concurrent_first_update_creates_one_task(self, db):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        _add_video(db, 'concurrent-update')
+        barrier = Barrier(8)
+
+        def update(_):
+            barrier.wait(timeout=5)
+            db.update_task_status('concurrent-update', TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(update, range(8)))
+
+        tasks = db.get_tasks('concurrent-update')
+        assert len(tasks) == 1
+        assert tasks[0].status == TaskStatus.RUNNING
+        assert tasks[0].started_at is not None
+
     def test_get_pending_steps(self, db):
         _add_video(db, "v1")
         _complete_partial_steps(db, "v1", [TaskStep.DOWNLOAD, TaskStep.WHISPER, TaskStep.SPLIT])
@@ -298,6 +348,116 @@ class TestStatistics:
         self._setup_mixed_videos(db)
         stats = db.get_statistics()
         assert stats['running_videos'] == 1
+
+    def test_recover_stale_running_task_with_dead_owner(self, db):
+        from datetime import datetime, timedelta
+
+        db.add_video(Video(
+            id="stale-video",
+            source_type=SourceType.YOUTUBE,
+            source_url="https://youtube.com/watch?v=stale-video",
+        ))
+        db.add_task(Task(video_id="stale-video", step=TaskStep.DOWNLOAD, status=TaskStatus.PENDING))
+        db.update_task_status("stale-video", TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+        with db.get_connection() as conn:
+            conn.execute(
+                """UPDATE tasks SET owner_pid = ?, heartbeat_at = ?
+                   WHERE video_id = ? AND step = ?""",
+                (99999999, datetime.now() - timedelta(seconds=600), "stale-video", "download"),
+            )
+
+        assert db.recover_stale_running_tasks(stale_after_seconds=300) == 1
+        task = db.get_task("stale-video", TaskStep.DOWNLOAD)
+        assert task.status == TaskStatus.FAILED
+        assert "heartbeat" in (task.error_message or "")
+
+    def test_running_task_records_owner_and_terminal_clears_it(self, db):
+        db.add_video(Video(
+            id="owner-video",
+            source_type=SourceType.YOUTUBE,
+            source_url="https://youtube.com/watch?v=owner-video",
+        ))
+        db.update_task_status("owner-video", TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT owner_pid, owner_started_at, heartbeat_at FROM tasks WHERE video_id = ?",
+                ("owner-video",),
+            ).fetchone()
+        assert row["owner_pid"]
+        assert row["owner_started_at"]
+        assert row["heartbeat_at"]
+
+        db.update_task_status("owner-video", TaskStep.DOWNLOAD, TaskStatus.COMPLETED)
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT owner_pid, owner_started_at, heartbeat_at FROM tasks WHERE video_id = ?",
+                ("owner-video",),
+            ).fetchone()
+        assert row["owner_pid"] is None
+        assert row["owner_started_at"] is None
+        assert row["heartbeat_at"] is None
+
+    def test_stale_recovery_preserves_live_and_unproven_owners(self, db):
+        from datetime import datetime, timedelta
+
+        for vid in ('live-owner', 'unknown-owner'):
+            _add_video(db, vid)
+            db.update_task_status(vid, TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+        with db.get_connection() as conn:
+            conn.execute("UPDATE tasks SET heartbeat_at = ?", (datetime.now() - timedelta(hours=1),))
+            conn.execute("UPDATE tasks SET owner_pid = NULL, owner_started_at = NULL WHERE video_id = 'unknown-owner'")
+
+        assert db.recover_stale_running_tasks() == 0
+        assert all(db.get_task(vid, TaskStep.DOWNLOAD).status == TaskStatus.RUNNING
+                   for vid in ('live-owner', 'unknown-owner'))
+
+    def test_stale_recovery_cannot_overwrite_concurrent_new_owner(self, db, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timedelta
+        from threading import Event
+        from vat.database import _process_identity
+
+        _add_video(db, 'restarted-owner')
+        db.update_task_status('restarted-owner', TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+        with db.get_connection() as conn:
+            conn.execute(
+                """UPDATE tasks SET owner_pid = 99999999, owner_started_at = 'dead', heartbeat_at = ?""",
+                (datetime.now() - timedelta(hours=1),),
+            )
+        inspecting_dead_owner = Event()
+        release_inspection = Event()
+        restart_attempted = Event()
+        restart_finished = Event()
+
+        def identity(pid):
+            if pid == 99999999:
+                inspecting_dead_owner.set()
+                assert release_inspection.wait(timeout=5)
+                return ''
+            return _process_identity(pid)
+
+        def restart():
+            restart_attempted.set()
+            db.update_task_status('restarted-owner', TaskStep.DOWNLOAD, TaskStatus.RUNNING)
+            restart_finished.set()
+
+        monkeypatch.setattr('vat.database._process_identity', identity)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            recovery = pool.submit(db.recover_stale_running_tasks)
+            assert inspecting_dead_owner.wait(timeout=5)
+            new_owner = pool.submit(restart)
+            assert restart_attempted.wait(timeout=5)
+            try:
+                assert not restart_finished.wait(timeout=0.1)
+            finally:
+                release_inspection.set()
+            assert recovery.result(timeout=5) == 1
+            new_owner.result(timeout=5)
+
+        task = db.get_task('restarted-owner', TaskStep.DOWNLOAD)
+        assert task.status == TaskStatus.RUNNING
+        assert task.completed_at is None
+        assert task.error_message is None
 
     def test_pending_not_counted_in_any_category(self, db):
         """纯待处理视频（无 task 记录）不计入任何统计"""
@@ -620,3 +780,18 @@ class TestDatabaseVersion:
             tables = {row['name'] for row in cursor.fetchall()}
             for expected in ['videos', 'tasks', 'playlists', 'playlist_videos', 'db_version']:
                 assert expected in tables, f"表 {expected} 不存在"
+
+    def test_v9_migration_backfills_terminal_task_end_time(self, db):
+        _add_video(db, "v_migrate")
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO tasks (video_id, step, status, started_at, completed_at) "
+                "VALUES (?, ?, ?, ?, NULL)",
+                ("v_migrate", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value, "2026-01-01 00:00:00"),
+            )
+            db._migrate_database(conn, 8, 9)
+            row = conn.execute(
+                "SELECT completed_at FROM tasks WHERE video_id = ? ORDER BY id DESC LIMIT 1",
+                ("v_migrate",),
+            ).fetchone()
+        assert row["completed_at"] == "2026-01-01 00:00:00"

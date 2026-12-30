@@ -27,9 +27,12 @@
 
 | 函数 | 说明 |
 |------|------|
-| `get_available_gpus()` | 通过 nvidia-smi 获取所有 GPU 信息（显存、利用率） |
+| `get_available_gpus()` | 通过 nvidia-smi 获取健康物理 GPU 信息；单卡异常时逐卡检测，避免阻断其余设备 |
 | `select_best_gpu()` | 自动选择显存最空闲的 GPU |
 | `resolve_gpu_device(device)` | 解析 device 参数：`"auto"` → 自动选择，`"cpu"` → CPU，`"0"` → 指定 GPU |
+| `get_cuda_device_index(gpu_id)` | 通过 UUID 将物理 GPU 编号映射到当前进程的 CUDA 逻辑编号；不可见时直接报错 |
+| `get_gpu_uuid(gpu_id)` | 获取健康物理 GPU 的稳定 UUID，用于子进程的 CUDA 可见设备掩码 |
+| `get_visible_gpu_ids()` | 将当前 CUDA 可见设备转换为健康物理编号列表，支持数字或 UUID 掩码 |
 | `is_cuda_available()` | 检查 CUDA 是否可用 |
 | `set_cuda_visible_devices(gpus)` | 设置 `CUDA_VISIBLE_DEVICES` 环境变量 |
 | `get_gpu_for_subprocess()` | 为子进程分配 GPU（多 GPU 调度使用） |
@@ -46,7 +49,10 @@ class GPUInfo:
     memory_used_mb: int
     memory_free_mb: int
     utilization_percent: int
+    uuid: str
 ```
+
+`GPUInfo.index` 和显存检查使用 `nvidia-smi` 的物理编号。CUDA 可能跳过故障卡、重新排序或被环境变量限制，模型的 `device_index` 必须使用 CUDA 逻辑编号，不应直接传入物理编号。Whisper 在加载模型时通过 UUID 完成映射，不修改主进程的 `CUDA_VISIBLE_DEVICES`。自动选择、显式解析和子进程环境生成都保留父进程的可见边界。`set_cuda_visible_devices()` 使用 UUID，并拒绝在 CUDA 驱动初始化后修改掩码。GPU 查询失败的诊断同时保留 stdout 和 stderr；全部设备不可用时仍按 GPU 原则报错，不回退 CPU。
 
 ---
 
@@ -164,7 +170,7 @@ logger.info("处理开始")
 
 | 资源 | 最大并发 | 最小间隔 | 锁超时 |
 |------|----------|----------|--------|
-| `youtube_download` | 配置项 `concurrency.max_concurrent_downloads`（默认 1） | 配置项 `download_delay` | 30 分钟 |
+| `youtube_download` | 配置项 `concurrency.max_concurrent_downloads`（默认 1） | 配置项 `download_delay` | 6 小时（直播占用 lane 时允许排队） |
 | `bilibili_upload` | 配置项 `concurrency.max_concurrent_uploads`（默认 1） | 配置项 `upload_interval` | 60 分钟 |
 
 ### 使用方式

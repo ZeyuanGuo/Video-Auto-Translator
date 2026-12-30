@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import yaml
+import pytest
 
 from vat.config import load_config, write_starter_config
 from vat.web.services import test_center as service
@@ -77,6 +78,412 @@ def test_run_llm_connectivity_test_includes_curl_reproduction(monkeypatch, tmp_p
     assert "curl -X POST" in payload["reproduction"]["curl_command"]
     assert "translate-model" in payload["reproduction"]["curl_command"]
     assert "Reply with EXACTLY OK" in payload["reproduction"]["curl_command"]
+    serialized = str(payload)
+    assert "translate-secret-key" not in serialized
+    assert "Bearer <API_KEY>" in payload["reproduction"]["curl_command"]
+
+
+def test_form_update_preserves_yaml_comments(monkeypatch, tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "# keep this comment\nstorage:\n  # keep nested comment\n  work_dir: /tmp/original\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("vat.web.services.test_center._resolve_active_config_path", lambda: config_path)
+    monkeypatch.setattr("vat.web.services.test_center.Config.from_dict", lambda data: data)
+    monkeypatch.setattr("vat.web.services.test_center._reload_web_runtime", lambda path: None)
+
+    service.save_main_config_form_data({"storage.work_dir": "/tmp/changed"})
+    text = config_path.read_text(encoding="utf-8")
+    assert "# keep this comment" in text
+    assert "# keep nested comment" in text
+
+
+def test_network_connectivity_reports_proxy_failure_and_direct_fallback(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.overrides["downloader"] = "http://proxy:8080"
+    config.proxy.candidates.pop("downloader", None)
+    monkeypatch.setattr("vat.web.services.test_center.get_web_config", lambda: config)
+    calls = []
+
+    class Response:
+        status_code = 200
+        url = "https://example.com/robots.txt"
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+        def get(self, *args, **kwargs):
+            calls.append(dict(proxies=self.proxies, trust_env=self.trust_env))
+            if self.proxies:
+                raise __import__("requests").RequestException("proxy down")
+            return Response()
+        def close(self):
+            pass
+
+    monkeypatch.setattr("vat.web.services.test_center.requests.Session", Session)
+    payload = service.run_network_connectivity_test("custom", url="https://example.com/robots.txt", stage="downloader")
+
+    assert payload["ok"] is False
+    assert payload["direct_fallback"]["ok"] is True
+    assert payload["diagnosis"].startswith("代理路由失败")
+    assert calls == [
+        {"proxies": {"http": "http://proxy:8080", "https": "http://proxy:8080"}, "trust_env": False},
+        {"proxies": {}, "trust_env": False},
+    ]
+
+
+def test_list_network_targets_is_stable(monkeypatch):
+    payload = service.list_network_targets()
+    assert [item["id"] for item in payload["targets"]] == ["youtube", "huggingface", "translate", "bilibili"]
+
+
+def test_list_network_routes_masks_proxy_credentials_and_inherited_direct(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.http_proxy = ""
+    config.proxy.overrides = {"translate": "http://user:secret@proxy.example:8080", "llm": "direct"}
+    config.proxy.candidates = {
+        "downloader": ["http://first:8080", "http://second:8080"],
+        "split": ["http://stale-candidate:8080"],
+    }
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: ["http://127.0.0.1:26962"])
+
+    result = service.list_network_routes()
+    stages = {item["stage"]: item for item in result["stages"]}
+    serialized = service.json.dumps(result)
+
+    assert "secret" not in serialized
+    assert "user:" not in serialized
+    assert stages["translate"]["proxy_candidates"] == ["http://***@proxy.example:8080"]
+    assert stages["split"]["route_id"] == "inherit"
+    assert stages["split"]["effective_route"] == "direct"
+    assert stages["downloader"]["route_id"].startswith("proxy-")
+    assert stages["downloader"]["proxy_candidates"] == ["http://first:8080", "http://second:8080"]
+    assert [item["id"] for item in result["options"][:2]] == ["inherit", "direct"]
+    assert any(item["label"] == "http://127.0.0.1:26962" for item in result["options"])
+    assert not any(item["label"] == "***" for item in result["options"])
+
+
+def test_local_network_proxy_urls_only_lists_listening_known_ports(monkeypatch):
+    probed = []
+
+    def connect(address, timeout):
+        probed.append(address)
+        assert timeout <= 0.05
+        if address[1] != 26962:
+            raise ConnectionRefusedError()
+        return __import__("contextlib").nullcontext()
+
+    monkeypatch.setattr(service.socket, "create_connection", connect)
+    assert service._local_network_proxy_urls() == ["http://127.0.0.1:26962"]
+    assert all(address[0] == "127.0.0.1" for address in probed)
+    assert len(probed) == 12
+
+
+def test_network_route_choices_do_not_duplicate_localhost_port_alias(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.http_proxy = "http://localhost:26962"
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: ["http://127.0.0.1:26962"])
+    options = service.list_network_routes()["options"]
+    assert len([item for item in options if "26962" in item["label"]]) == 1
+
+
+@pytest.mark.parametrize("route_id", ["inherit", "direct", "authenticated"])
+def test_save_network_route_preserves_comments_and_backup(monkeypatch, tmp_path, route_id):
+    config_path, _ = _make_config(tmp_path)
+    parser = service.YAML(typ="rt")
+    data = parser.load(config_path.read_text(encoding="utf-8"))
+    data.pop("proxy")
+    output = service.StringIO()
+    parser.dump(data, output)
+    text = output.getvalue() + (
+        "# preserve network comments\nproxy:\n"
+        "  http_proxy: http://global:8080 # global comment\n"
+        "  downloader: http://first:8080 # stage comment\n"
+        "  llm: http://user:secret@authenticated:8080\n"
+        "  candidates:\n"
+        "    downloader: [http://first:8080, http://second:8080] # candidate comment\n"
+    )
+    config_path.write_text(text, encoding="utf-8")
+    runtime = {"config": load_config(str(config_path))}
+    monkeypatch.setattr(service, "_resolve_active_config_path", lambda: config_path)
+    monkeypatch.setattr(service, "get_web_config", lambda: runtime["config"])
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: [])
+    monkeypatch.setattr(service, "_reload_web_runtime", lambda path: runtime.update(config=load_config(str(path))))
+    if route_id == "authenticated":
+        route_id = next(item["id"] for item in service.list_network_routes()["options"] if "authenticated" in item["label"])
+
+    result = service.save_network_route("downloader", route_id)
+    saved_text = config_path.read_text(encoding="utf-8")
+    saved = yaml.safe_load(saved_text)
+    assert "# preserve network comments" in saved_text
+    assert "# global comment" in saved_text
+    assert "# stage comment" in saved_text
+    assert "# candidate comment" in saved_text
+    assert result["backup"]["name"].endswith(".bak")
+    assert "applied_updates" not in result
+    assert "secret" not in service.json.dumps(result)
+    if route_id == "inherit":
+        assert saved["proxy"]["downloader"] == ""
+        assert saved["proxy"]["candidates"]["downloader"] == []
+        assert runtime["config"].get_stage_proxy_candidates("downloader") == ["http://global:8080"]
+    elif route_id == "direct":
+        assert saved["proxy"]["downloader"] == "direct"
+        assert saved["proxy"]["candidates"]["downloader"] == ["http://first:8080", "http://second:8080"]
+        assert runtime["config"].get_stage_proxy_candidates("downloader") == []
+    else:
+        assert saved["proxy"]["downloader"] == "http://user:secret@authenticated:8080"
+        assert saved["proxy"]["candidates"]["downloader"] == [
+            "http://user:secret@authenticated:8080", "http://first:8080", "http://second:8080",
+        ]
+
+
+def test_save_network_route_rejects_unknown_route_without_writing(monkeypatch, tmp_path):
+    config_path, config = _make_config(tmp_path)
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: [])
+    monkeypatch.setattr(service, "save_main_config_form_data", lambda updates: pytest.fail("must not save"))
+    with pytest.raises(ValueError, match="未知网络阶段"):
+        service.save_network_route("not-a-stage", "direct")
+    with pytest.raises(ValueError, match="出口已不可用"):
+        service.save_network_route("downloader", "unknown-choice")
+
+
+@pytest.mark.parametrize("stage, expected_host", [
+    ("split", "split.example"), ("optimize", "opt.example"),
+    ("scene_identify", "scene.example"), ("video_info_translate", "video.example"),
+])
+def test_network_llm_stage_uses_its_endpoint_and_credentials(monkeypatch, tmp_path, stage, expected_host):
+    _, config = _make_config(tmp_path)
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    calls = []
+
+    def request(url, proxy, headers, **kwargs):
+        calls.append((url, headers))
+        return {"ok": True, "status_code": 200, "reachable": True}
+
+    monkeypatch.setattr(service, "_network_request", request)
+    result = service.run_network_connectivity_test("translate", stage=stage)
+    assert result["ok"]
+    assert calls[0][0] == f"https://{expected_host}/v1/models"
+    assert calls[0][1]["Authorization"].startswith("Bearer ")
+    assert "secret-key" not in service.json.dumps(result)
+
+
+@pytest.mark.parametrize("target_id, stage", [("youtube", "translate"), ("bilibili", "split"), ("translate", "uploader")])
+def test_network_builtin_rejects_wrong_stage_without_request(monkeypatch, tmp_path, target_id, stage):
+    _, config = _make_config(tmp_path)
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_network_request", lambda *args, **kwargs: pytest.fail("must not request"))
+    result = service.run_network_connectivity_test(target_id, stage=stage)
+    assert not result["ok"]
+    assert result["error"]["message"] == "测试目标与业务阶段不匹配"
+
+
+def test_custom_network_url_never_receives_llm_credentials(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+
+    def request(url, proxy, headers, **kwargs):
+        assert url == "https://unrelated.example/health"
+        assert "Authorization" not in headers
+        return {"ok": True, "status_code": 200}
+
+    monkeypatch.setattr(service, "_network_request", request)
+    assert service.run_network_connectivity_test("custom", url="https://unrelated.example/health", stage="translate")["ok"]
+
+
+def test_llm_network_test_does_not_claim_unsupported_candidate_fallback(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.overrides["translate"] = "http://actual-runtime:8080"
+    config.proxy.candidates["translate"] = ["http://would-succeed-but-unused:8080"]
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: [])
+    calls = []
+
+    def request(url, proxy, headers, **kwargs):
+        calls.append(proxy)
+        return {"ok": False, "status_code": None, "reachable": False}
+
+    monkeypatch.setattr(service, "_network_request", request)
+    result = service.run_network_connectivity_test("translate")
+    assert not result["ok"]
+    assert calls == ["http://actual-runtime:8080", None]
+    stage = next(item for item in service.list_network_routes()["stages"] if item["stage"] == "translate")
+    assert stage["proxy_candidates"] == ["http://actual-runtime:8080"]
+
+
+def test_uploader_network_test_inherits_host_proxy_when_unconfigured(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.http_proxy = ""
+    config.proxy.overrides.clear()
+    config.proxy.candidates.clear()
+    monkeypatch.setenv("HTTP_PROXY", "http://must-not-use:8080")
+    monkeypatch.setattr(service, "get_web_config", lambda: config)
+    monkeypatch.setattr(service, "_local_network_proxy_urls", lambda: [])
+
+    def request(url, proxy, headers, *, inherit_env=False):
+        assert proxy is None
+        assert inherit_env is True
+        return {"ok": True, "status_code": 200}
+
+    monkeypatch.setattr(service, "_network_request", request)
+    assert service.run_network_connectivity_test("bilibili")["route"] == "environment"
+    stage = next(item for item in service.list_network_routes()["stages"] if item["stage"] == "uploader")
+    assert stage["route_id"] == "inherit"
+    assert stage["effective_route"] == "environment"
+
+
+def test_network_connectivity_distinguishes_reachable_http_error_and_masks_secrets(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.overrides["downloader"] = "http://user:secret@proxy.example:8080"
+    config.proxy.candidates.pop("downloader", None)
+    monkeypatch.setattr("vat.web.services.test_center.get_web_config", lambda: config)
+
+    class Response:
+        status_code = 403
+        url = "https://example.com/robots.txt?token=must-not-leak"
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+
+        def get(self, *args, **kwargs):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("vat.web.services.test_center.requests.Session", Session)
+    payload = service.run_network_connectivity_test(
+        "custom",
+        url="https://example.com/robots.txt?token=must-not-leak",
+        stage="downloader",
+    )
+
+    assert payload["ok"] is False
+    assert payload["effective"]["reachable"] is True
+    assert payload["effective"]["usable"] is False
+    assert payload["url"] == "https://example.com/robots.txt"
+    assert "must-not-leak" not in service.json.dumps(payload)
+    assert payload["proxy"] == "http://***@proxy.example:8080"
+
+
+def test_network_connectivity_uses_proxy_candidates_and_direct_fallback(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.overrides.pop("downloader", None)
+    config.proxy.http_proxy = ""
+    config.proxy.candidates["downloader"] = [
+        "http://bad:8080",
+        "http://good:8080",
+    ]
+    monkeypatch.setattr("vat.web.services.test_center.get_web_config", lambda: config)
+    calls = []
+
+    class Response:
+        status_code = 200
+        url = "https://example.com/robots.txt"
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+
+        def get(self, *args, **kwargs):
+            calls.append(dict(proxies=self.proxies, trust_env=self.trust_env))
+            if self.proxies.get("http") == "http://bad:8080":
+                raise __import__("requests").RequestException("first exit down")
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("vat.web.services.test_center.requests.Session", Session)
+    payload = service.run_network_connectivity_test(
+        "custom", url="https://example.com/robots.txt", stage="downloader"
+    )
+
+    assert payload["ok"] is True
+    assert payload["route"] == "proxy"
+    assert payload["proxy"] == "http://good:8080"
+    assert payload["proxy_candidates"] == ["http://bad:8080", "http://good:8080"]
+    assert [item["proxy"] for item in payload["proxy_attempts"]] == [
+        "http://bad:8080", "http://good:8080"
+    ]
+    assert calls == [
+        {"proxies": {"http": "http://bad:8080", "https": "http://bad:8080"}, "trust_env": False},
+        {"proxies": {"http": "http://good:8080", "https": "http://good:8080"}, "trust_env": False},
+    ]
+
+
+def test_network_connectivity_explicit_direct_override_ignores_candidates(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.overrides["downloader"] = "direct"
+    config.proxy.candidates["downloader"] = ["http://must-not-use:8080"]
+    monkeypatch.setattr("vat.web.services.test_center.get_web_config", lambda: config)
+
+    class Response:
+        status_code = 200
+        url = "https://example.com/robots.txt"
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+        def get(self, *args, **kwargs):
+            assert self.proxies == {}
+            assert self.trust_env is False
+            return Response()
+        def close(self):
+            pass
+
+    monkeypatch.setattr("vat.web.services.test_center.requests.Session", Session)
+    payload = service.run_network_connectivity_test(
+        "custom", url="https://example.com/robots.txt", stage="downloader"
+    )
+
+    assert payload["ok"] is True
+    assert payload["route"] == "direct"
+    assert payload["proxy_candidates"] == []
+    assert payload["direct_fallback"] is None
+
+
+def test_network_connectivity_inherits_host_proxy_when_stage_unconfigured(monkeypatch, tmp_path):
+    _, config = _make_config(tmp_path)
+    config.proxy.http_proxy = ""
+    config.proxy.overrides.clear()
+    config.proxy.candidates.clear()
+    monkeypatch.setattr("vat.web.services.test_center.get_web_config", lambda: config)
+    calls = []
+
+    class Response:
+        status_code = 204
+        url = "https://example.com/health"
+
+    class Session:
+        def __init__(self):
+            self.trust_env = False
+            self.proxies = {}
+
+        def get(self, *args, **kwargs):
+            calls.append({"trust_env": self.trust_env, "proxies": dict(self.proxies)})
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("vat.web.services.test_center.requests.Session", Session)
+    payload = service.run_network_connectivity_test(
+        "custom", url="https://example.com/health", stage="downloader"
+    )
+
+    assert payload["ok"] is True
+    assert payload["route"] == "environment"
+    assert calls == [{"trust_env": True, "proxies": {}}]
 
 
 def test_build_prompt_preview_translate_masks_api_key(monkeypatch, tmp_path):

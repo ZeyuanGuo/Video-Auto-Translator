@@ -17,6 +17,9 @@ from pathlib import Path
 from contextlib import contextmanager
 
 from vat.utils.logger import setup_logger
+from vat.models import DEFAULT_STAGE_SEQUENCE, expand_stage_group
+from vat.models import is_task_status_satisfied
+from vat.database import _process_identity
 
 logger = setup_logger("web.jobs")
 RESULT_JSON_MARKER = "[RESULT_JSON]"
@@ -30,6 +33,14 @@ class JobStatus(Enum):
     PARTIAL_COMPLETED = "partial_completed"  # 部分视频失败，其余成功
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class JobConflictError(RuntimeError):
+    """提交的视频已由活动 Job 保留，调用者可以稍后重试。"""
+
+    def __init__(self, video_ids: List[str]):
+        self.video_ids = video_ids
+        super().__init__(f"以下视频已有待启动或运行中的任务: {', '.join(video_ids)}")
 
 
 # 支持的 tools 任务类型（非 process 类型）
@@ -108,6 +119,7 @@ class JobManager:
     
     任务通过子进程执行，与 Web 服务器生命周期解耦
     """
+    PENDING_LAUNCH_TIMEOUT_SECONDS = 300
     
     def __init__(self, db_path: str, log_dir: str, config_path: Optional[str] = None):
         self.db_path = db_path
@@ -115,6 +127,19 @@ class JobManager:
         self.config_path = config_path
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._init_table()
+
+    @staticmethod
+    def _canonicalize_process_steps(steps: Optional[List[str]]) -> List[str]:
+        """Persist concrete task step names so result aggregation matches tasks."""
+        if not steps or any(str(step).lower() == "all" for step in steps):
+            return [step.value for step in DEFAULT_STAGE_SEQUENCE]
+        expanded = []
+        for raw_step in steps:
+            for step in expand_stage_group(str(raw_step).strip()):
+                if step.value not in expanded:
+                    expanded.append(step.value)
+        order = {step.value: idx for idx, step in enumerate(DEFAULT_STAGE_SEQUENCE)}
+        return sorted(expanded, key=order.__getitem__)
     
     @contextmanager
     def _get_connection(self):
@@ -208,6 +233,11 @@ class JobManager:
         now = datetime.now()
         log_file = str(self.log_dir / f"job_{job_id}.log")
         
+        if task_type == 'process':
+            video_ids = list(dict.fromkeys(video_ids))
+            steps = self._canonicalize_process_steps(steps)
+            self._refresh_stale_running_jobs()
+
         # 统一：将 process 特有参数合并到 task_params
         merged_params = dict(task_params or {})
         if task_type == 'process':
@@ -223,6 +253,41 @@ class JobManager:
         # 写入数据库
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            if task_type == 'process':
+                # PENDING is a reservation before Popen. Serialize the
+                # reservation check and INSERT across Web/Watch processes.
+                conn.execute("BEGIN IMMEDIATE")
+                rows = cursor.execute(
+                    """SELECT video_ids, steps, status, force FROM web_jobs
+                       WHERE task_type = 'process' AND status IN ('pending', 'running')"""
+                ).fetchall()
+                conflicts = set()
+                task_table = cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+                ).fetchone()
+                for row in rows:
+                    overlap = set(video_ids) & set(json.loads(row['video_ids']))
+                    if (task_table and row['status'] == JobStatus.RUNNING.value
+                            and not row['force']):
+                        overlap.difference_update(self._get_completed_video_ids(
+                            cursor, list(overlap), json.loads(row['steps'])
+                        ))
+                    conflicts.update(overlap)
+                if video_ids and task_table:
+                    placeholders = ','.join('?' for _ in video_ids)
+                    active_tasks = cursor.execute(
+                        f"""SELECT DISTINCT video_id FROM (
+                                SELECT video_id, status,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY video_id, step ORDER BY id DESC
+                                       ) AS rn
+                                FROM tasks WHERE video_id IN ({placeholders})
+                            ) WHERE rn = 1 AND status = 'running'""",
+                        video_ids,
+                    ).fetchall()
+                    conflicts.update(row['video_id'] for row in active_tasks)
+                if conflicts:
+                    raise JobConflictError([vid for vid in video_ids if vid in conflicts])
             cursor.execute("""
                 INSERT INTO web_jobs 
                 (job_id, video_ids, steps, gpu_device, force, status, log_file, created_at,
@@ -531,7 +596,12 @@ class JobManager:
                 'kind': '--kind',
                 'target_id': '--target-id',
                 'video_id': '--video-id',
+                # Network custom probes arrive from the Web API as ``url``;
+                # the CLI exposes the same value through its generic path
+                # option. Keep both names supported for existing callers.
+                'url': '--path',
                 'path': '--path',
+                'stage': '--stage',
             },
         }
 
@@ -704,7 +774,25 @@ class JobManager:
     def update_job_status(self, job_id: str):
         """检查并更新任务状态（通过检查进程是否存在）"""
         job = self.get_job(job_id)
-        if not job or job.status != JobStatus.RUNNING or not job.pid:
+        if not job or job.status != JobStatus.RUNNING:
+            return
+
+        if not job.pid:
+            if not job.is_tools_task:
+                self._cleanup_orphaned_running_tasks(job)
+            with self._get_connection() as conn:
+                conn.execute(
+                    """UPDATE web_jobs
+                       SET status = ?, error = ?, finished_at = ?
+                       WHERE job_id = ? AND status = ?""",
+                    (
+                        JobStatus.FAILED.value,
+                        "任务记录缺少有效 PID，已按孤儿任务清理",
+                        datetime.now(),
+                        job_id,
+                        JobStatus.RUNNING.value,
+                    ),
+                )
             return
 
         if self._is_process_alive(job.pid):
@@ -714,8 +802,8 @@ class JobManager:
                 with self._get_connection() as conn:
                     cursor = conn.cursor()
                     cursor.execute("""
-                        UPDATE web_jobs SET progress = ? WHERE job_id = ?
-                    """, (progress, job_id))
+                        UPDATE web_jobs SET progress = ? WHERE job_id = ? AND status = ?
+                    """, (progress, job_id, JobStatus.RUNNING.value))
             return
         
         # tools 任务没有 tasks 表记录，无需清理孤儿 task
@@ -733,14 +821,14 @@ class JobManager:
             cursor.execute("""
                 UPDATE web_jobs 
                 SET status = ?, error = ?, progress = ?, finished_at = ?
-                WHERE job_id = ?
-            """, (status.value, error, progress, datetime.now(), job_id))
+                WHERE job_id = ? AND status = ?
+            """, (status.value, error, progress, datetime.now(), job_id, JobStatus.RUNNING.value))
     
     def _cleanup_orphaned_running_tasks(self, job: WebJob):
         """清理 job 关联视频中残留的 running 状态 task
         
-        当 job 进程已结束但 tasks 表中仍有 running 状态记录时，
-        将这些记录标记为 failed（进程异常终止）。
+        仅清理实际 owner 已结束的最新 running task。视频和步骤可能已经
+        被新 Job 或直接 CLI 接管，不能从旧 Job 已结束推导 task 已失联。
         """
         video_ids = job.video_ids
         requested_steps = job.steps
@@ -749,13 +837,16 @@ class JobManager:
         
         try:
             with self._get_connection() as conn:
+                # Serialize selection and update so a concurrent task restart
+                # cannot acquire ownership between the check and the write.
+                conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
                 for vid in video_ids:
                     placeholders = ','.join('?' * len(requested_steps))
                     # 查找该视频在请求步骤中仍为 running 的最新 task 记录
                     cursor.execute(f"""
-                        SELECT id, step FROM (
-                            SELECT id, step, status,
+                        SELECT id, step, owner_pid, owner_started_at FROM (
+                            SELECT id, step, status, owner_pid, owner_started_at,
                                    ROW_NUMBER() OVER (PARTITION BY step ORDER BY id DESC) as rn
                             FROM tasks
                             WHERE video_id = ? AND step IN ({placeholders})
@@ -764,11 +855,23 @@ class JobManager:
                     
                     orphaned = cursor.fetchall()
                     for row in orphaned:
+                        owner_pid = row["owner_pid"]
+                        # Legacy/direct-CLI rows may not carry ownership
+                        # metadata. They are not provably owned by this
+                        # WebJob, so leave them for Database's owner-aware
+                        # stale-task recovery instead of guessing.
+                        if not owner_pid or not row["owner_started_at"]:
+                            continue
+                        if (owner_pid and row["owner_started_at"] and
+                                _process_identity(owner_pid) == str(row["owner_started_at"]) and
+                                self._is_process_alive(owner_pid)):
+                            continue
                         cursor.execute("""
-                            UPDATE tasks SET status = 'failed', 
-                                   error_message = '进程异常终止（job 进程已退出）'
-                            WHERE id = ?
-                        """, (row['id'],))
+                            UPDATE tasks SET status = 'failed', completed_at = ?,
+                                   error_message = '进程异常终止（task owner 已退出）',
+                                   owner_pid = NULL, owner_started_at = NULL, heartbeat_at = NULL
+                            WHERE id = ? AND status = 'running'
+                        """, (datetime.now(), row['id']))
                         logger.warning(
                             f"清理孤儿 task: video={vid} step={row['step']} "
                             f"task_id={row['id']} (job={job.job_id})"
@@ -841,7 +944,7 @@ class JobManager:
                 incomplete_steps = []
                 for step_name in requested_steps:
                     info = step_statuses.get(step_name, {})
-                    if info.get('status') != 'completed':
+                    if not is_task_status_satisfied(info.get('status')):
                         incomplete_steps.append(step_name)
 
                 if incomplete_steps:
@@ -924,44 +1027,52 @@ class JobManager:
             return JobStatus.FAILED, f"日志解析失败: {e}", 0.0
     
     def cleanup_all_orphaned_running_tasks(self):
-        """全局清理：将所有没有活跃 job 进程的 running tasks 标记为 failed
-        
-        适用于启动时或定期检查，清理因进程崩溃导致的孤儿 running 记录。
+        """收敛明确属于 WebJob 的孤儿 task。
+
+        直接通过 CLI 启动的 process 没有 ``web_jobs`` 所有者，不能仅凭
+        ``tasks.status=running`` 判定它已崩溃；这类任务必须保留，避免
+        Web/Watch 启动清理误伤人类正在运行的 CLI。只有曾被 WebJob 声明
+        拥有、且不再受活跃 WebJob 保护的任务才会被标记为 failed。
         """
-        # 获取真正在运行的 job 的 video_ids
-        active_video_ids = set()
+        self._refresh_stale_running_jobs()
+
+    def _refresh_stale_running_jobs(self) -> None:
+        """在读取活动 job 视图前收敛死亡 running 与卡住 pending。"""
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM web_jobs WHERE status = 'running'")
-            for row in cursor.fetchall():
-                job = self._row_to_job(row)
-                # 检查进程是否真正存活
-                if job.pid:
-                    try:
-                        os.kill(job.pid, 0)
-                        active_video_ids.update(job.video_ids)
-                    except ProcessLookupError:
-                        pass  # 进程已死，不加入活跃集合
-        
-        # 查找所有 running 状态的 tasks
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, video_id, step FROM tasks WHERE status = 'running'
-            """)
-            orphaned = []
-            for row in cursor.fetchall():
-                if row['video_id'] not in active_video_ids:
-                    orphaned.append(row)
-            
-            if orphaned:
-                for row in orphaned:
-                    cursor.execute("""
-                        UPDATE tasks SET status = 'failed',
-                               error_message = '进程异常终止（清理孤儿记录）'
-                        WHERE id = ?
-                    """, (row['id'],))
-                logger.warning(f"全局清理: 修复 {len(orphaned)} 条孤儿 running task 记录")
+            rows = conn.execute(
+                """SELECT job_id, pid, status, created_at FROM web_jobs
+                   WHERE status IN (?, ?)""",
+                (JobStatus.RUNNING.value, JobStatus.PENDING.value),
+            ).fetchall()
+
+        for row in rows:
+            if row["status"] == JobStatus.RUNNING.value:
+                pid = row["pid"]
+                if not pid or not self._is_process_alive(pid):
+                    self.update_job_status(row["job_id"])
+                continue
+
+            created_raw = row["created_at"]
+            try:
+                created_at = datetime.fromisoformat(str(created_raw))
+                pending_age = (datetime.now() - created_at).total_seconds()
+            except (TypeError, ValueError):
+                pending_age = self.PENDING_LAUNCH_TIMEOUT_SECONDS + 1
+            if pending_age >= self.PENDING_LAUNCH_TIMEOUT_SECONDS:
+                with self._get_connection() as conn:
+                    conn.execute(
+                        """UPDATE web_jobs
+                           SET status = ?, error = ?, finished_at = ?
+                           WHERE job_id = ? AND status = ?""",
+                        (
+                            JobStatus.FAILED.value,
+                            "任务一直处于 pending，未能启动子进程，已回收",
+                            datetime.now(),
+                            row["job_id"],
+                            JobStatus.PENDING.value,
+                        ),
+                    )
+                logger.warning("回收未启动的 pending job: %s", row["job_id"])
     
     def get_running_job_for_video(self, video_id: str) -> Optional[WebJob]:
         """查找正在处理指定视频且该视频尚未完成的 running job
@@ -969,6 +1080,7 @@ class JobManager:
         只有视频在 job 中尚未完成所有请求步骤时才算 active。
         已成功完成所有步骤的视频不再关联到 running job。
         """
+        self._refresh_stale_running_jobs()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -979,7 +1091,7 @@ class JobManager:
             for row in cursor.fetchall():
                 job = self._row_to_job(row)
                 if video_id in job.video_ids:
-                    if not self._is_video_completed_in_job(cursor, video_id, job.steps):
+                    if job.force or not self._is_video_completed_in_job(cursor, video_id, job.steps):
                         return job
         return None
     
@@ -989,18 +1101,21 @@ class JobManager:
         已在 job 中成功完成所有请求步骤的视频不再被阻塞，
         允许它们被提交到新任务中。
         """
+        self._refresh_stale_running_jobs()
         result = set()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT video_ids, steps FROM web_jobs WHERE status = 'running'
+                SELECT video_ids, steps, force FROM web_jobs WHERE status = 'running'
             """)
             for row in cursor.fetchall():
                 video_ids = json.loads(row['video_ids'])
                 steps = json.loads(row['steps'])
                 if not video_ids or not steps:
                     continue
-                completed_vids = self._get_completed_video_ids(
+                # Existing satisfied rows do not prove that a forced rerun
+                # finished: the CLI may not have reached invalidation yet.
+                completed_vids = set() if row['force'] else self._get_completed_video_ids(
                     cursor, video_ids, steps
                 )
                 for vid in video_ids:

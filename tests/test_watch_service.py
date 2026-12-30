@@ -11,9 +11,12 @@ Watch 服务单元测试
 
 import json
 import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -23,7 +26,10 @@ from typing import Optional, Dict, List
 import pytest
 
 from vat.services.watch_service import WatchService
-from vat.services.process_job_submitter import build_process_job_submitter
+from vat.services.process_job_submitter import (
+    build_process_job_reconciler,
+    build_process_job_submitter,
+)
 from vat.models import TaskStep, TaskStatus, DEFAULT_STAGE_SEQUENCE
 
 
@@ -49,13 +55,20 @@ class FakePlaylist:
     id: str
     title: str = "Test Playlist"
     source_url: str = "https://www.youtube.com/playlist?list=PLtest"
+    metadata: Dict = field(default_factory=dict)
 
 
 @dataclass
 class FakeSyncResult:
     """测试用 SyncResult"""
     new_videos: List[str] = field(default_factory=list)
+    existing_videos: List[str] = field(default_factory=list)
     total_videos: int = 0
+    watch_new_videos: Optional[List[str]] = None
+
+    def __post_init__(self):
+        if self.watch_new_videos is None:
+            self.watch_new_videos = list(self.new_videos)
 
 
 @pytest.fixture
@@ -112,7 +125,10 @@ def tmp_db(tmp_path):
             gpu_id INTEGER,
             started_at TIMESTAMP,
             completed_at TIMESTAMP,
-            error_message TEXT
+            error_message TEXT,
+            owner_pid INTEGER,
+            owner_started_at TEXT,
+            heartbeat_at TIMESTAMP
         )
     """)
     
@@ -130,6 +146,7 @@ def mock_config():
     config.watch.max_new_videos_per_round = 0
     config.watch.default_concurrency = 1
     config.watch.max_retries = 3
+    config.watch.fetch_upload_dates = False
     config.storage.work_dir = "/tmp/vat_test"
     return config
 
@@ -168,7 +185,8 @@ def mock_job_manager():
     """
     submitter = MagicMock()
     submitter.return_value = "test-job-id"
-    with patch('vat.services.watch_service.build_process_job_submitter', return_value=submitter):
+    with patch('vat.services.watch_service.build_process_job_submitter', return_value=submitter), \
+         patch('vat.services.watch_service.build_process_job_reconciler', return_value=MagicMock()):
         yield submitter
 
 
@@ -181,6 +199,32 @@ def _insert_task(db_path: str, video_id: str, step: str, status: str):
     )
     conn.commit()
     conn.close()
+
+
+def _insert_previous_watch_round(
+    db_path, round_number, *, submitted=(), retries=(),
+    session_id="previous", session_config=None,
+):
+    if session_config is None:
+        session_config = {"watch_candidate_policy": "newer-than-known"}
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO watch_sessions
+               (session_id, playlist_ids, status, config, started_at)
+               VALUES (?, '["PL_test"]', 'stopped', ?, ?)""",
+            (session_id, json.dumps(session_config), datetime.now().isoformat()),
+        )
+        conn.execute(
+            """INSERT INTO watch_rounds
+               (session_id, round_number, playlist_id, started_at,
+                submitted_video_ids, retry_video_ids)
+               VALUES (?, ?, 'PL_test', ?, ?, ?)""",
+            (
+                session_id, round_number, datetime.now().isoformat(),
+                json.dumps(submitted) if submitted else None,
+                json.dumps(retries) if retries else None,
+            ),
+        )
 
 
 # ========== Session 管理测试 ==========
@@ -204,6 +248,137 @@ class TestSessionManagement:
             assert row['status'] == 'running'
             assert row['pid'] == os.getpid()
             assert json.loads(row['playlist_ids']) == ["PL_test"]
+
+    def test_restore_candidates_from_latest_stopped_session(self, mock_config, mock_db, tmp_db):
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            """INSERT INTO watch_sessions
+               (session_id, playlist_ids, status, pid, config, started_at)
+               VALUES ('previous', '[\"PL_test\"]', 'stopped', ?, ?, ?)""",
+            (os.getpid(), json.dumps({"watch_candidate_policy": "newer-than-known"}), datetime.now().isoformat()),
+        )
+        conn.execute(
+            """INSERT INTO watch_rounds
+               (session_id, round_number, playlist_id, started_at, submitted_video_ids, retry_video_ids)
+               VALUES ('previous', 1, 'PL_test', ?, ?, ?)""",
+            (datetime.now().isoformat(), json.dumps(["vid_failed", "vid_tail"]), None),
+        )
+        conn.commit()
+        conn.close()
+        _insert_task(tmp_db, "vid_failed", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._restore_previous_session_candidates()
+
+        assert service._session_submitted_ids == {"vid_failed", "vid_tail"}
+
+    @pytest.mark.parametrize("newer_session", [False, True])
+    def test_restore_candidates_survive_empty_rounds(
+        self, mock_config, mock_db, tmp_db, newer_session
+    ):
+        _insert_previous_watch_round(
+            tmp_db, 1, submitted=["vid_failed", "vid_tail"], retries=["vid_pending"]
+        )
+        empty_session = "newer" if newer_session else "previous"
+        for round_number in range(2, 9):
+            _insert_previous_watch_round(tmp_db, round_number, session_id=empty_session)
+        _insert_task(tmp_db, "vid_failed", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._restore_previous_session_candidates()
+
+        assert service._session_submitted_ids == {"vid_failed", "vid_tail"}
+        assert service._pending_submission_ids == {"vid_pending"}
+        assert service._get_retry_candidates(["vid_failed", "vid_tail"]) == ["vid_failed", "vid_tail"]
+
+    def test_restore_only_submitted_retries_consume_budget_across_restarts(
+        self, mock_config, mock_db, tmp_db
+    ):
+        _insert_previous_watch_round(tmp_db, 1, submitted=["vid_failed"])
+        for round_number in (2, 3, 5, 6):
+            _insert_previous_watch_round(tmp_db, round_number, retries=["vid_failed"])
+        _insert_previous_watch_round(
+            tmp_db, 4, submitted=["vid_failed"], retries=["vid_failed"]
+        )
+        _insert_task(tmp_db, "vid_failed", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        mock_db.get_video.return_value = FakeVideo(id="vid_failed")
+
+        for restart in range(3):
+            service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+            service._restore_previous_session_candidates()
+            assert service._retry_counts == {"vid_failed": 1}
+            assert service._get_retry_candidates(["vid_failed"]) == ["vid_failed"]
+            _insert_previous_watch_round(
+                tmp_db, 1, retries=["vid_failed"], session_id=f"restart-{restart}"
+            )
+
+    def test_restore_filters_finished_unavailable_and_restricted_candidates(
+        self, mock_config, mock_db, tmp_db
+    ):
+        videos = {
+            "vid_done": FakeVideo(id="vid_done"),
+            "vid_skipped": FakeVideo(id="vid_skipped"),
+            "vid_unavailable": FakeVideo(id="vid_unavailable", metadata={"unavailable": True}),
+            "vid_restricted": FakeVideo(id="vid_restricted", metadata={"availability": "subscriber_only"}),
+            "vid_member_title": FakeVideo(id="vid_member_title", title="【メン限】配信"),
+            "vid_running": FakeVideo(id="vid_running"),
+            "vid_upcoming": FakeVideo(id="vid_upcoming", metadata={"live_status": "is_upcoming"}),
+            "vid_pending": FakeVideo(id="vid_pending"),
+        }
+        _insert_previous_watch_round(
+            tmp_db, 1,
+            submitted=list(videos) + ["vid_missing"],
+            retries=["vid_unavailable", "vid_restricted", "vid_done"],
+        )
+        for step in DEFAULT_STAGE_SEQUENCE:
+            _insert_task(tmp_db, "vid_done", step.value, TaskStatus.COMPLETED.value)
+            _insert_task(tmp_db, "vid_skipped", step.value, TaskStatus.SKIPPED.value)
+        _insert_task(tmp_db, "vid_running", TaskStep.DOWNLOAD.value, TaskStatus.RUNNING.value)
+        mock_db.get_video.side_effect = videos.get
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"], force=True)
+
+        service._restore_previous_session_candidates()
+
+        assert service._session_submitted_ids == {"vid_running", "vid_upcoming", "vid_pending"}
+        assert service._pending_submission_ids == set()
+        assert service._retry_counts == {}
+        assert service._get_retry_candidates(sorted(service._session_submitted_ids)) == ["vid_pending"]
+
+    def test_restore_ignores_sessions_without_current_candidate_policy(
+        self, mock_config, mock_db, tmp_db
+    ):
+        _insert_previous_watch_round(
+            tmp_db, 1, submitted=["vid_legacy"], retries=["vid_legacy"],
+            session_id="legacy", session_config={},
+        )
+        mock_db.get_video.return_value = FakeVideo(id="vid_legacy")
+        _insert_task(tmp_db, "vid_legacy", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._restore_previous_session_candidates()
+
+        assert service._session_submitted_ids == set()
+        assert service._pending_submission_ids == set()
+        assert service._retry_counts == {}
+        mock_db.get_video.assert_not_called()
+
+    def test_restore_checks_only_requested_stage_completion(
+        self, mock_config, mock_db, tmp_db
+    ):
+        _insert_previous_watch_round(tmp_db, 1, submitted=["vid_downloaded"])
+        _insert_task(tmp_db, "vid_downloaded", TaskStep.DOWNLOAD.value, TaskStatus.COMPLETED.value)
+        mock_db.get_video.return_value = FakeVideo(id="vid_downloaded")
+        service = WatchService(
+            config=mock_config, db=mock_db, playlist_ids=["PL_test"], stages="download"
+        )
+
+        service._restore_previous_session_candidates()
+
+        assert service._session_submitted_ids == set()
+        assert service._pending_submission_ids == set()
+
     
     def test_finalize_session(self, mock_config, mock_db):
         """测试 session 结束时状态更新"""
@@ -283,10 +458,135 @@ class TestSessionManagement:
         with pytest.raises(RuntimeError, match="已被 session"):
             service._check_existing_sessions()
 
+    def test_pid_reuse_does_not_block_new_watch(self, mock_config, mock_db, tmp_db):
+        """存活但启动标识不同的 PID 必须视为旧 owner，而不是当前 Watch。"""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            """INSERT INTO watch_sessions
+               (session_id, playlist_ids, status, pid, config, started_at)
+               VALUES ('reused-pid', '[\"PL_test\"]', 'running', ?, ?, ?)""",
+            (
+                os.getpid(),
+                json.dumps({"pid_identity": "definitely-not-this-process"}),
+                datetime.now().isoformat(),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"], once=True)
+        service._check_existing_sessions()
+
+        with mock_db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, error FROM watch_sessions WHERE session_id = 'reused-pid'"
+            ).fetchone()
+            assert row["status"] == "stopped"
+            assert "PID 已复用" in row["error"]
+
+    def test_create_session_rechecks_overlap_inside_write_transaction(self, mock_config, mock_db, tmp_db):
+        """即使调用方跳过 preflight，INSERT 边界也不能重复占用同一 Playlist。"""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            """INSERT INTO watch_sessions
+               (session_id, playlist_ids, status, pid, started_at)
+               VALUES (?, ?, 'running', ?, ?)""",
+            ("existing", json.dumps(["PL_test"]), os.getpid(), datetime.now().isoformat()),
+        )
+        conn.commit()
+        conn.close()
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"], once=True)
+        service._session_id = "new-session"
+        with pytest.raises(RuntimeError, match="已被 session"):
+            service._create_session()
+
+    def test_concurrent_create_reserves_playlist_once(self, mock_config, mock_db):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        services = [WatchService(config=mock_config, db=mock_db, playlist_ids=['PL_test']) for _ in range(4)]
+        for idx, service in enumerate(services):
+            service._session_id = f'concurrent-{idx}'
+        barrier = Barrier(len(services))
+
+        def create(service):
+            barrier.wait(timeout=5)
+            try:
+                service._create_session()
+                return True
+            except RuntimeError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=len(services)) as pool:
+            results = list(pool.map(create, services))
+
+        assert sum(results) == 1
+        with mock_db.get_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM watch_sessions WHERE status='running'").fetchone()[0] == 1
+
+    def test_zombie_child_is_not_considered_alive(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        deadline = time.monotonic() + 5
+        try:
+            state = ""
+            while time.monotonic() < deadline:
+                try:
+                    with open(f"/proc/{child.pid}/status", encoding="utf-8") as status_file:
+                        state_line = next(line for line in status_file if line.startswith("State:"))
+                    state = state_line.split()[1]
+                except (FileNotFoundError, StopIteration):
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.01)
+
+            assert state == "Z"
+            assert WatchService._is_pid_alive(child.pid) is False
+        finally:
+            child.wait(timeout=5)
+
 
 # ========== 视频筛选测试 ==========
 
 class TestVideoFiltering:
+    def test_upcoming_is_deferred_but_live_and_vod_remain_processable(self, mock_config, mock_db):
+        videos = {
+            "scheduled": FakeVideo(id="scheduled", metadata={"live_status": "is_upcoming"}),
+            "live": FakeVideo(id="live", metadata={"live_status": "is_live"}),
+            "vod": FakeVideo(id="vod", metadata={"live_status": "was_live"}),
+        }
+        mock_db.get_video.side_effect = videos.get
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+
+        assert service._get_processable_videos(list(videos)) == ["live", "vod"]
+        assert service._pending_submission_ids == {"scheduled"}
+        assert service._get_retry_candidates(list(videos)) == ["live", "vod"]
+
+        videos["scheduled"].metadata["live_status"] = "is_live"
+        assert service._get_processable_videos(["scheduled"]) == ["scheduled"]
+
+    def test_deferred_upcoming_survives_empty_round_and_restart(self, mock_config, mock_db):
+        mock_db.get_video.return_value = FakeVideo(
+            id="scheduled", metadata={"live_status": "is_upcoming"}
+        )
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._session_id = "deferred-session"
+        service._create_session()
+        service._round_number = 1
+        service.playlist_service = MagicMock()
+        service.playlist_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        service.playlist_service.sync_playlist.return_value = FakeSyncResult(new_videos=["scheduled"])
+        service._submit_process_job = MagicMock()
+
+        assert service._process_playlist("PL_test") == (0, 0)
+        service._submit_process_job.assert_not_called()
+        service._finalize_session()
+
+        resumed = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        resumed._restore_previous_session_candidates()
+        assert resumed._pending_submission_ids == {"scheduled"}
+        assert resumed._retry_counts == {}
     
     def test_new_video_is_processable(self, mock_config, mock_db, tmp_db):
         """没有任何 task 的视频应该可以处理"""
@@ -298,6 +598,226 @@ class TestVideoFiltering:
         )
         result = service._get_processable_videos(["vid_new"])
         assert "vid_new" in result
+
+    def test_member_only_video_is_not_automatically_processable(self, mock_config, mock_db, tmp_db):
+        restricted = FakeVideo(
+            id="vid_member",
+            title="【メン限】配信",
+            metadata={},
+        )
+        structured = FakeVideo(
+            id="vid_subscriber",
+            title="Ordinary title",
+            metadata={"availability": "subscriber_only"},
+        )
+        public = FakeVideo(id="vid_public", title="Public live", metadata={"availability": "public"})
+        mock_db.get_video = MagicMock(
+            side_effect=lambda vid: {v.id: v for v in [restricted, structured, public]}.get(vid)
+        )
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+
+        assert service._get_processable_videos(["vid_member", "vid_subscriber", "vid_public"]) == ["vid_public"]
+
+    def test_retry_recovers_fail_fast_tail_without_spending_its_retry_budget(self, mock_config, mock_db, tmp_db):
+        mock_db.get_video = MagicMock(side_effect=lambda vid: FakeVideo(id=vid, title=vid))
+        _insert_task(tmp_db, "vid_failed", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            """CREATE TABLE web_jobs (
+                job_id TEXT PRIMARY KEY, video_ids TEXT, status TEXT,
+                pid INTEGER, error TEXT, finished_at TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO web_jobs (job_id, video_ids, status, pid)
+               VALUES ('job-active', ?, 'running', ?)""",
+            (json.dumps(["vid_failed", "vid_tail"]), os.getpid()),
+        )
+        conn.commit()
+        conn.close()
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        assert service._get_retry_candidates(["vid_failed", "vid_tail"]) == []
+
+        with mock_db.get_connection() as conn:
+            conn.execute("UPDATE web_jobs SET status='failed' WHERE job_id='job-active'")
+
+        assert service._get_retry_candidates(["vid_failed", "vid_tail"]) == ["vid_failed", "vid_tail"]
+        service._retry_counts["vid_failed"] = mock_config.watch.max_retries
+        assert service._get_retry_candidates(["vid_failed", "vid_tail"]) == ["vid_tail"]
+
+    def test_dead_web_job_does_not_override_task_result(self, mock_config, mock_db, tmp_db, monkeypatch):
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_done"))
+        for step in DEFAULT_STAGE_SEQUENCE:
+            _insert_task(tmp_db, "vid_done", step.value, TaskStatus.COMPLETED.value)
+        with sqlite3.connect(tmp_db) as conn:
+            conn.execute(
+                """CREATE TABLE web_jobs (
+                    job_id TEXT PRIMARY KEY, video_ids TEXT, status TEXT,
+                    pid INTEGER, error TEXT, finished_at TEXT, created_at TEXT
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO web_jobs (job_id, video_ids, status, pid, created_at)
+                   VALUES ('dead-done-job', ?, 'running', ?, ?)""",
+                (json.dumps(["vid_done"]), 99999999, datetime.now().isoformat()),
+            )
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        monkeypatch.setattr(service, "_is_pid_alive", lambda _pid: False)
+
+        assert service._has_active_web_job("vid_done") is False
+        with mock_db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, error FROM web_jobs WHERE job_id='dead-done-job'"
+            ).fetchone()
+        assert row["status"] == "running"
+        assert row["error"] is None
+
+    @pytest.mark.parametrize("task_status, expected_job_status", [
+        ("completed", "completed"),
+        ("failed", "failed"),
+    ])
+    def test_filter_reconciles_finished_job_without_web_request(
+        self, mock_config, mock_db, tmp_db, monkeypatch, task_status, expected_job_status
+    ):
+        from vat.web.jobs import JobManager
+
+        reconciler = build_process_job_reconciler(tmp_db)
+        manager = JobManager(tmp_db, str(Path(tmp_db).parent / "job_logs"))
+        with manager._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO web_jobs
+                   (job_id, video_ids, steps, status, pid, created_at, started_at)
+                   VALUES (?, ?, ?, 'running', ?, ?, ?)""",
+                ("finished-job", '["vid_done"]', '["download"]', 99999999,
+                 datetime.now(), datetime.now()),
+            )
+        _insert_task(tmp_db, "vid_done", "download", task_status)
+        monkeypatch.setattr(JobManager, "_is_process_alive", lambda _self, _pid: False)
+        service = WatchService(
+            mock_config, mock_db, ["PL_test"], stages="download",
+            process_job_reconciler=reconciler,
+        )
+
+        # Even an empty discovery round must finalize the previous batch.
+        assert service._get_processable_videos([]) == []
+
+        job = manager.get_job("finished-job")
+        assert job.status.value == expected_job_status
+        assert job.finished_at is not None
+
+    def test_retry_fixes_failed_job_history_before_new_success(
+        self, mock_config, mock_db, tmp_db, monkeypatch
+    ):
+        from vat.web.jobs import JobManager, JobStatus
+
+        manager = JobManager(tmp_db, str(Path(tmp_db).parent / "job_logs"))
+        with manager._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO web_jobs
+                   (job_id, video_ids, steps, status, pid, created_at, started_at)
+                   VALUES ('old-failed', '["vid_retry"]', '["download"]',
+                           'running', 99999999, ?, ?)""",
+                (datetime.now(), datetime.now()),
+            )
+        _insert_task(tmp_db, "vid_retry", "download", "failed")
+        mock_db.get_video.return_value = FakeVideo(id="vid_retry")
+        monkeypatch.setattr(JobManager, "_is_process_alive", lambda _self, _pid: False)
+        service = WatchService(
+            mock_config, mock_db, ["PL_test"], stages="download",
+            process_job_reconciler=build_process_job_reconciler(tmp_db),
+        )
+
+        assert service._get_retry_candidates(["vid_retry"]) == ["vid_retry"]
+        previous = manager.get_job("old-failed")
+        assert previous.status == JobStatus.FAILED
+
+        _insert_task(tmp_db, "vid_retry", "download", "completed")
+        assert service._get_retry_candidates(["vid_retry"]) == []
+        manager.update_job_status("old-failed")
+
+        current = manager.get_job("old-failed")
+        assert current.status == JobStatus.FAILED
+        assert current.error == previous.error
+        assert current.finished_at == previous.finished_at
+
+    def test_job_exiting_after_round_refresh_is_finalized_before_retry(
+        self, mock_config, mock_db, tmp_db, monkeypatch
+    ):
+        from vat.web.jobs import JobManager, JobStatus
+
+        manager = JobManager(tmp_db, str(Path(tmp_db).parent / "job_logs"))
+        with manager._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO web_jobs
+                   (job_id, video_ids, steps, status, pid, created_at, started_at)
+                   VALUES ('exiting-job', '["vid_retry"]', '["download"]',
+                           'running', 99999999, ?, ?)""",
+                (datetime.now(), datetime.now()),
+            )
+        _insert_task(tmp_db, "vid_retry", "download", "failed")
+        mock_db.get_video.return_value = FakeVideo(id="vid_retry")
+        # The initial refresh observes a live process; Watch then observes
+        # its exit and must refresh again before returning a retry candidate.
+        checks = iter([True, False, False])
+        monkeypatch.setattr(JobManager, "_is_process_alive", lambda _self, _pid: next(checks))
+        service = WatchService(
+            mock_config, mock_db, ["PL_test"], stages="download",
+            process_job_reconciler=build_process_job_reconciler(tmp_db),
+        )
+        monkeypatch.setattr(service, "_is_pid_alive", lambda _pid: False)
+
+        assert service._get_retry_candidates(["vid_retry"]) == ["vid_retry"]
+        assert manager.get_job("exiting-job").status == JobStatus.FAILED
+
+    def test_failed_submission_remains_processable_next_round(self, mock_config, mock_db, tmp_db):
+        """同步已保存 membership 后，临时 submitter 失败不能丢失新视频。"""
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_pending"))
+        playlist_service = MagicMock()
+        playlist_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        playlist_service.sync_playlist.side_effect = [
+            FakeSyncResult(new_videos=["vid_pending"], total_videos=1),
+            FakeSyncResult(existing_videos=["vid_pending"], total_videos=1),
+        ]
+
+        service = WatchService(
+            config=mock_config,
+            db=mock_db,
+            playlist_ids=["PL_test"],
+        )
+        service.playlist_service = playlist_service
+        service._session_id = "session-retry-submit"
+        service._submit_process_job = MagicMock(side_effect=[None, "job-retry"])
+
+        service._process_playlist("PL_test")
+        assert service._pending_submission_ids == {"vid_pending"}
+        assert service._session_submitted_ids == set()
+
+        service._process_playlist("PL_test")
+        assert service._submit_process_job.call_args.args[0] == ["vid_pending"]
+        assert service._pending_submission_ids == set()
+        assert service._session_submitted_ids == {"vid_pending"}
+
+    def test_pending_web_job_is_not_resubmitted(self, mock_config, mock_db, tmp_db):
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_queued"))
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("""
+            CREATE TABLE web_jobs (
+                job_id TEXT PRIMARY KEY, video_ids TEXT, status TEXT,
+                pid INTEGER, error TEXT, finished_at TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT INTO web_jobs (job_id, video_ids, status) VALUES (?, ?, 'pending')",
+            ("job-queued", json.dumps(["vid_queued"])),
+        )
+        conn.commit()
+        conn.close()
+
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        assert service._get_processable_videos(["vid_queued"]) == []
     
     def test_completed_video_excluded(self, mock_config, mock_db, tmp_db):
         """所有阶段都 completed 的视频应被排除"""
@@ -313,6 +833,35 @@ class TestVideoFiltering:
         )
         result = service._get_processable_videos(["vid_done"])
         assert "vid_done" not in result
+
+    def test_partial_watch_only_checks_requested_stages(self, mock_config, mock_db, tmp_db):
+        """部分阶段 watch 不应因未请求的后续阶段缺记录而每轮重复提交。"""
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_partial"))
+        for step in (TaskStep.DOWNLOAD, TaskStep.WHISPER, TaskStep.SPLIT):
+            _insert_task(tmp_db, "vid_partial", step.value, TaskStatus.COMPLETED.value)
+
+        service = WatchService(
+            config=mock_config,
+            db=mock_db,
+            playlist_ids=["PL_test"],
+            stages="download,asr",
+        )
+
+        assert service._get_processable_videos(["vid_partial"]) == []
+
+    def test_skipped_requested_stage_counts_as_satisfied(self, mock_config, mock_db, tmp_db):
+        """直通阶段为 skipped 时也应阻止 Watch 重复提交。"""
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_skipped"))
+        for step in DEFAULT_STAGE_SEQUENCE:
+            _insert_task(tmp_db, "vid_skipped", step.value, TaskStatus.SKIPPED.value)
+
+        service = WatchService(
+            config=mock_config,
+            db=mock_db,
+            playlist_ids=["PL_test"],
+        )
+
+        assert service._get_processable_videos(["vid_skipped"]) == []
     
     def test_running_video_excluded(self, mock_config, mock_db, tmp_db):
         """有 running task 的视频应被排除"""
@@ -366,6 +915,33 @@ class TestVideoFiltering:
         
         result = service._get_retry_candidates(["vid_exhaust"])
         assert "vid_exhaust" not in result
+
+    def test_exhausted_failure_is_recorded_in_round_instead_of_no_work(
+        self, mock_config, mock_db, tmp_db, caplog
+    ):
+        mock_db.get_video.return_value = FakeVideo(id='blocked')
+        _insert_task(tmp_db, 'blocked', 'whisper', TaskStatus.FAILED.value)
+        with mock_db.get_connection() as conn:
+            conn.execute("UPDATE tasks SET error_message='GPU device handle error' WHERE video_id='blocked'")
+        service = WatchService(
+            mock_config, mock_db, ['PL_test'], once=True,
+            process_job_submitter=lambda **kwargs: pytest.fail('must not resubmit'),
+            process_job_reconciler=lambda: None,
+        )
+        service._retry_counts['blocked'] = mock_config.watch.max_retries
+        service._session_submitted_ids.add('blocked')
+        service.playlist_service = MagicMock()
+        service.playlist_service.get_playlist.return_value = FakePlaylist(id='PL_test')
+        service.playlist_service.sync_playlist.return_value = FakeSyncResult(existing_videos=['blocked'])
+
+        service.run()
+
+        with mock_db.get_connection() as conn:
+            row = conn.execute('SELECT jobs_submitted, error FROM watch_rounds ORDER BY id DESC LIMIT 1').fetchone()
+        assert row['jobs_submitted'] == 0
+        assert 'blocked [whisper]' in row['error']
+        assert '自动重试已用尽' in row['error']
+        assert 'GPU device handle error' in row['error']
 
 
 # ========== Round 记录测试 ==========
@@ -421,6 +997,98 @@ class TestRoundRecording:
 # ========== 集成测试（mock 外部调用） ==========
 
 class TestWatchOnceMode:
+
+    def test_sigterm_during_sync_does_not_submit_or_start_next_playlist(
+        self, mock_job_manager, mock_config, mock_db
+    ):
+        playlist_service = MagicMock()
+        playlist_service.get_playlist.return_value = FakePlaylist(id="PL_A")
+
+        def sync_then_stop(**kwargs):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return FakeSyncResult(new_videos=["vid_new"], total_videos=1)
+
+        playlist_service.sync_playlist.side_effect = sync_then_stop
+        service = WatchService(
+            config=mock_config, db=mock_db,
+            playlist_ids=["PL_A", "PL_B"], interval_minutes=30,
+        )
+        service.playlist_service = playlist_service
+        previous_handler = signal.getsignal(signal.SIGTERM)
+
+        service.run()
+
+        assert service._stop_requested
+        assert playlist_service.sync_playlist.call_count == 1
+        mock_job_manager.assert_not_called()
+        assert signal.getsignal(signal.SIGTERM) == previous_handler
+        with mock_db.get_connection() as conn:
+            session = conn.execute("SELECT * FROM watch_sessions").fetchone()
+            assert session["status"] == "stopped"
+            assert session["total_jobs_submitted"] == 0
+
+    def test_startup_error_restores_signal_handlers(self, mock_config, mock_db):
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._check_existing_sessions = MagicMock(side_effect=RuntimeError("already watched"))
+        previous_handlers = {
+            signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)
+        }
+
+        with pytest.raises(RuntimeError, match="already watched"):
+            service.run()
+
+        for signum, handler in previous_handlers.items():
+            assert signal.getsignal(signum) == handler
+
+    def test_real_sigterm_finishes_disposable_watch_session(self, tmp_path):
+        db_path = tmp_path / "signal-watch.db"
+        child_code = """
+import logging
+import sys
+import time
+from types import SimpleNamespace
+logging.disable(logging.CRITICAL)
+from vat.database import Database
+from vat.services.watch_service import WatchService
+
+config = SimpleNamespace(watch=SimpleNamespace(
+    max_retries=3, max_new_videos_per_round=20, fetch_upload_dates=False,
+))
+service = WatchService(
+    config, Database(sys.argv[1]), ["PL_A", "PL_B"],
+    process_job_submitter=lambda **kwargs: print("UNEXPECTED_SUBMIT", flush=True),
+)
+class PlaylistService:
+    def get_playlist(self, playlist_id):
+        return SimpleNamespace(title=playlist_id, source_url="https://example.com/playlist")
+    def sync_playlist(self, **kwargs):
+        print("SYNC_READY", flush=True)
+        time.sleep(0.5)
+        return SimpleNamespace(new_videos=["video"], watch_new_videos=["video"], total_videos=1)
+service.playlist_service = PlaylistService()
+service.run()
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", child_code, str(db_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        try:
+            assert process.stdout.readline().strip() == "SYNC_READY"
+            process.send_signal(signal.SIGTERM)
+            output, _ = process.communicate(timeout=15)
+            assert process.returncode == 0, output
+            assert "UNEXPECTED_SUBMIT" not in output
+            assert "SYNC_READY" not in output
+            with sqlite3.connect(db_path) as conn:
+                status, jobs = conn.execute(
+                    "SELECT status, total_jobs_submitted FROM watch_sessions"
+                ).fetchone()
+                assert status == "stopped"
+                assert jobs == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
     
     def test_once_mode_no_new_videos(self, mock_job_manager, mock_config, mock_db, tmp_db):
         """once 模式：无新视频时正常退出"""
@@ -575,6 +1243,79 @@ class TestWatchOnceMode:
         
         # 无新视频 → 不提交任何任务（即使 playlist 有大量未完成视频）
         mock_job_manager.assert_not_called()
+
+    def test_existing_latest_video_is_recovered_after_sync_restart(
+        self, mock_job_manager, mock_config, mock_db, tmp_db
+    ):
+        """视频已被上一轮同步入库但尚未建 task 时，重启 Watch 不应漏掉它。"""
+        mock_config.storage.work_dir = str(Path(tmp_db).parent)
+        mock_db.get_video = MagicMock(return_value=FakeVideo(id="vid_recent"))
+
+        mock_pl_service = MagicMock()
+        mock_pl_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        mock_pl_service.sync_playlist.return_value = FakeSyncResult(
+            new_videos=[], existing_videos=["vid_recent"], total_videos=1
+        )
+        mock_pl_service.get_playlist.return_value.metadata = {'watch_pending_video_ids': ['vid_recent']}
+
+        service = WatchService(
+            config=mock_config, db=mock_db,
+            playlist_ids=["PL_test"], once=True,
+        )
+        service.playlist_service = mock_pl_service
+        service.run()
+
+        mock_job_manager.assert_called_once()
+        assert mock_job_manager.call_args.kwargs["video_ids"] == ["vid_recent"]
+
+        with mock_db.get_connection() as conn:
+            session = conn.execute("SELECT * FROM watch_sessions").fetchone()
+            assert session["total_new_found"] == 0
+            assert session["total_jobs_submitted"] == 1
+
+    def test_existing_latest_video_is_recovered_alongside_new_video(
+        self, mock_job_manager, mock_config, mock_db
+    ):
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+        service = WatchService(
+            config=mock_config, db=mock_db, playlist_ids=["PL_test"], once=True,
+        )
+        service.playlist_service = MagicMock()
+        service.playlist_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        service.playlist_service.sync_playlist.return_value = FakeSyncResult(
+            new_videos=["vid_new"], existing_videos=["vid_recent"], total_videos=2,
+        )
+        service.playlist_service.get_playlist.return_value.metadata = {'watch_pending_video_ids': ['vid_recent']}
+
+        service.run()
+
+        mock_job_manager.assert_called_once()
+        assert mock_job_manager.call_args.kwargs["video_ids"] == ["vid_new", "vid_recent"]
+        with mock_db.get_connection() as conn:
+            session = conn.execute("SELECT * FROM watch_sessions").fetchone()
+            assert session["total_new_found"] == 1
+
+    def test_durable_candidates_are_recovered_without_processing_unowned_history(
+        self, mock_job_manager, mock_config, mock_db
+    ):
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+        service = WatchService(
+            config=mock_config, db=mock_db, playlist_ids=["PL_test"], once=True,
+        )
+        service.playlist_service = MagicMock()
+        service.playlist_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        existing_ids = [f"vid_existing_{index}" for index in range(12)]
+        service._pending_submission_ids.add(existing_ids[0])
+        service.playlist_service.get_playlist.return_value.metadata = {'watch_pending_video_ids': existing_ids[:2]}
+        service.playlist_service.sync_playlist.return_value = FakeSyncResult(
+            new_videos=["vid_new"], existing_videos=existing_ids, total_videos=13,
+        )
+
+        service.run()
+
+        assert mock_job_manager.call_args.kwargs["video_ids"] == ["vid_new"] + existing_ids[:2]
+        assert existing_ids[10] not in service._session_submitted_ids
+        assert existing_ids[11] not in service._session_submitted_ids
     
     def test_max_new_per_round_limit(self, mock_job_manager, mock_config, mock_db, tmp_db):
         """max_new_videos_per_round 限制每轮提交数量"""
@@ -604,6 +1345,46 @@ class TestWatchOnceMode:
         # 验证 submit_job 调用中的 video_ids 被截断为 2 个
         call_kwargs = mock_job_manager.call_args.kwargs
         assert len(call_kwargs['video_ids']) == 2
+        assert service._pending_submission_ids == {"v2", "v3", "v4"}
+        with mock_db.get_connection() as conn:
+            round_record = conn.execute("SELECT * FROM watch_rounds").fetchone()
+            assert json.loads(round_record["submitted_video_ids"]) == ["v0", "v1"]
+            assert json.loads(round_record["retry_video_ids"]) == ["v2", "v3", "v4"]
+
+        resumed = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        resumed._restore_previous_session_candidates()
+        assert resumed._pending_submission_ids == {"v2", "v3", "v4"}
+        assert resumed._retry_counts == {}
+
+    def test_limited_tail_is_submitted_next_round_without_new_discovery(
+        self, mock_config, mock_db
+    ):
+        mock_config.watch.max_new_videos_per_round = 1
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+        service = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_test"])
+        service._session_id = "limited-tail-session"
+        service._create_session()
+        service.playlist_service = MagicMock()
+        service.playlist_service.get_playlist.return_value = FakePlaylist(id="PL_test")
+        prefix_ids = [f"vid_complete_{index}" for index in range(10)]
+        service.playlist_service.sync_playlist.side_effect = [
+            FakeSyncResult(new_videos=["vid_first", "vid_tail"], total_videos=2),
+            FakeSyncResult(existing_videos=prefix_ids + ["vid_first", "vid_tail"], total_videos=12),
+        ]
+        service._submit_process_job = MagicMock(side_effect=["first-job", "tail-job"])
+        service._get_processable_videos = MagicMock(
+            side_effect=lambda video_ids: [video_id for video_id in video_ids if video_id not in prefix_ids]
+        )
+        service._get_retry_candidates = MagicMock(return_value=[])
+
+        service._round_number = 1
+        assert service._process_playlist("PL_test") == (1, 1)
+        assert service._pending_submission_ids == {"vid_tail"}
+        service._round_number = 2
+        assert service._process_playlist("PL_test") == (1, 1)
+        assert service._submit_process_job.call_args.args[0] == ["vid_tail"]
+        assert service._pending_submission_ids == set()
+        service._finalize_session()
     
     def test_sync_failure_continues(self, mock_job_manager, mock_config, mock_db, tmp_db):
         """playlist sync 失败时记录错误并继续"""
@@ -629,6 +1410,7 @@ class TestWatchOnceMode:
             rd = conn.execute("SELECT * FROM watch_rounds").fetchone()
             assert rd is not None
             assert "Network error" in rd['error']
+            assert conn.execute("SELECT COUNT(*) FROM watch_rounds").fetchone()[0] == 1
         
         # 没有提交任何任务
         mock_job_manager.assert_not_called()
@@ -648,7 +1430,7 @@ class TestWatchOnceMode:
         mock_pl_service = MagicMock()
         mock_pl_service.get_playlist.return_value = FakePlaylist(id="PL_test")
         mock_pl_service.sync_playlist.return_value = FakeSyncResult(
-            new_videos=["vid_new"], total_videos=3
+            new_videos=["vid_new"], existing_videos=['vid_fail'], total_videos=3
         )
         
         mock_db.get_video = MagicMock(side_effect=lambda vid: FakeVideo(id=vid))
@@ -858,7 +1640,9 @@ class TestFullLifecycle:
         mock_pl_service = MagicMock()
         mock_pl_service.get_playlist.return_value = FakePlaylist(id="PL_mixed")
         mock_pl_service.sync_playlist.return_value = FakeSyncResult(
-            new_videos=["v_new1", "v_new2"], total_videos=6
+            new_videos=["v_new1", "v_new2"],
+            existing_videos=['v_done', 'v_running', 'v_failed', 'v_unavail'],
+            total_videos=6,
         )
         mock_pl_service.get_playlist_videos.return_value = all_videos
         
@@ -949,7 +1733,7 @@ class TestFullLifecycle:
         mock_pl_service2 = MagicMock()
         mock_pl_service2.get_playlist.return_value = FakePlaylist(id="PL_retry")
         mock_pl_service2.sync_playlist.return_value = FakeSyncResult(
-            new_videos=["v3"], total_videos=3
+            new_videos=["v3"], existing_videos=['v1', 'v2'], total_videos=3
         )
         # 现在 playlist 有 v1(已完成)、v2(失败)、v3(新)
         mock_pl_service2.get_playlist_videos.return_value = [
@@ -1060,12 +1844,12 @@ class TestFullLifecycle:
         mock_pl_service = MagicMock()
         mock_pl_service.get_playlist.return_value = FakePlaylist(id="PL_max")
         mock_pl_service.sync_playlist.return_value = FakeSyncResult(
-            new_videos=[], total_videos=1
+            existing_videos=['v_stubborn'], total_videos=1
         )
         mock_pl_service.get_playlist_videos.return_value = [FakeVideo(id="v_stubborn")]
         mock_db.get_video = MagicMock(return_value=FakeVideo(id="v_stubborn"))
         
-        # 模拟 3 次运行（超过 max_retries=2）
+        # 模拟连续 3 个 Watch session；后续 session 从 watch_rounds 恢复重试状态。
         for i in range(3):
             mock_job_manager.reset_mock()
             svc = WatchService(
@@ -1073,10 +1857,9 @@ class TestFullLifecycle:
                 playlist_ids=["PL_max"], once=True,
             )
             svc.playlist_service = mock_pl_service
-            # 手动设置重试计数（模拟跨 session 的累计）
-            svc._retry_counts = {"v_stubborn": i}
-            # v_stubborn 必须在 session 提交记录中才能被 retry
-            svc._session_submitted_ids.add("v_stubborn")
+            if i == 0:
+                # v_stubborn 必须在本 session 提交记录中才能启动首次重试。
+                svc._session_submitted_ids.add("v_stubborn")
             svc.run()
             
             if i < 2:
@@ -1085,6 +1868,154 @@ class TestFullLifecycle:
             else:
                 # 第 3 次超过限制，不再重试
                 mock_job_manager.assert_not_called()
+
+
+class TestDurableWatchOwnership:
+    @staticmethod
+    def make_service(tmp_path, mock_config, entries):
+        from vat.database import Database
+        from vat.models import Playlist
+        from vat.services.playlist_service import PlaylistService
+
+        db = Database(str(tmp_path / 'watch.db'))
+        db.add_playlist(Playlist(id='PL_durable', title='Test', source_url='https://youtube.com/@test/streams'))
+        playlist_service = PlaylistService(db, mock_config)
+        playlist_service._downloader = MagicMock()
+        playlist_service._downloader.get_playlist_info.return_value = {
+            'id': 'PL_durable', 'title': 'Test', 'uploader': 'Test', 'entries': entries,
+        }
+        jobs = []
+
+        def submit(**kwargs):
+            jobs.append(kwargs['video_ids'])
+            return f'job-{len(jobs)}'
+
+        watch = WatchService(
+            mock_config, db, ['PL_durable'], once=True,
+            process_job_submitter=submit, process_job_reconciler=lambda: None,
+        )
+        watch.playlist_service = playlist_service
+        return watch, db, jobs
+
+    @pytest.mark.parametrize('baseline', [True, False])
+    def test_baseline_and_historical_backfill_never_become_owned_on_next_round(
+        self, tmp_path, mock_config, baseline
+    ):
+        from vat.models import SourceType, Video
+
+        entries = [{'id': 'known', 'title': 'Known', 'duration': 120},
+                   {'id': 'history', 'title': 'History', 'duration': 120}]
+        watch, db, jobs = self.make_service(tmp_path, mock_config, entries)
+        if baseline:
+            db.add_video(Video(id='known', source_type=SourceType.YOUTUBE,
+                               source_url='https://youtube.com/watch?v=known',
+                               title='Known', metadata={'duration': 120}))
+            db.add_video_to_playlist('known', 'PL_durable', 1)
+        watch.force = True
+
+        watch.run()
+        watch.run()
+
+        assert jobs == []
+        assert db.get_playlist('PL_durable').metadata.get('watch_pending_video_ids', []) == []
+
+    def test_sync_before_watch_restart_preserves_only_new_owned_video_until_completed(
+        self, tmp_path, mock_config
+    ):
+        from vat.models import SourceType, Video
+
+        entries = [{'id': 'fresh', 'title': 'Fresh', 'duration': 120},
+                   {'id': 'known', 'title': 'Known', 'duration': 120}]
+        watch, db, jobs = self.make_service(tmp_path, mock_config, entries)
+        db.add_video(Video(id='known', source_type=SourceType.YOUTUBE,
+                           source_url='https://youtube.com/watch?v=known',
+                           title='Known', metadata={'duration': 120}))
+        db.add_video_to_playlist('known', 'PL_durable', 1)
+
+        # Sync finishes, then its caller disappears before recording a round.
+        watch.playlist_service.sync_playlist(
+            'https://youtube.com/@test/streams', fetch_upload_dates=False,
+            target_playlist_id='PL_durable',
+        )
+        assert db.get_playlist('PL_durable').metadata['watch_pending_video_ids'] == ['fresh']
+        watch.run()
+        assert jobs == [['fresh']]
+
+        for step in DEFAULT_STAGE_SEQUENCE:
+            db.update_task_status('fresh', step, TaskStatus.COMPLETED)
+        watch.force = True
+        watch.run()
+        assert jobs == [['fresh']]
+        assert db.get_playlist('PL_durable').metadata['watch_pending_video_ids'] == []
+
+    def test_unstarted_tail_does_not_exhaust_budget_across_restarts(
+        self, mock_config, mock_db, tmp_db
+    ):
+        mock_db.get_video.side_effect = lambda video_id: FakeVideo(id=video_id)
+        _insert_previous_watch_round(tmp_db, 1, submitted=['tail'])
+        for _ in range(mock_config.watch.max_retries):
+            watch = WatchService(
+                mock_config, mock_db, ['PL_test'], once=True,
+                process_job_submitter=lambda **kwargs: 'tail-job',
+                process_job_reconciler=lambda: None,
+            )
+            watch.playlist_service = MagicMock()
+            watch.playlist_service.get_playlist.return_value = FakePlaylist(id='PL_test')
+            watch.playlist_service.sync_playlist.return_value = FakeSyncResult(existing_videos=['tail'])
+            watch.run()
+            assert watch._retry_counts == {}
+
+        _insert_task(tmp_db, 'tail', TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        resumed = WatchService(mock_config, mock_db, ['PL_test'])
+        resumed._restore_previous_session_candidates()
+        assert resumed._retry_counts == {}
+        assert resumed._get_retry_candidates(['tail']) == ['tail']
+
+    def test_intent_before_membership_survives_temporary_source_absence(self, tmp_path, mock_config):
+        from vat.models import SourceType, Video
+
+        watch, db, jobs = self.make_service(tmp_path, mock_config, [])
+        db.add_video(Video(id='known', source_type=SourceType.YOUTUBE,
+                           source_url='https://youtube.com/watch?v=known',
+                           title='Known', metadata={'duration': 120}))
+        db.add_video_to_playlist('known', 'PL_durable', 1)
+        db.update_playlist('PL_durable', metadata={'watch_pending_video_ids': ['crash']})
+        watch.run()
+        assert jobs == []
+        assert db.get_playlist('PL_durable').metadata['watch_pending_video_ids'] == ['crash']
+
+        watch.playlist_service._downloader.get_playlist_info.return_value['entries'] = [
+            {'id': 'known', 'title': 'Known', 'duration': 120},
+            {'id': 'crash', 'title': 'Recovered', 'duration': 120},
+        ]
+        watch.run()
+        assert jobs == [['crash']]
+
+    def test_submitted_retry_counts_when_child_immediately_marks_task_running(
+        self, mock_config, mock_db, tmp_db
+    ):
+        mock_db.get_video.return_value = FakeVideo(id='failed')
+        _insert_task(tmp_db, 'failed', TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+
+        def submit(**kwargs):
+            with mock_db.get_connection() as conn:
+                conn.execute("UPDATE tasks SET status='running' WHERE video_id='failed'")
+            return 'job-running'
+
+        watch = WatchService(
+            mock_config, mock_db, ['PL_test'], once=True,
+            process_job_submitter=submit, process_job_reconciler=lambda: None,
+        )
+        watch._session_submitted_ids.add('failed')
+        watch.playlist_service = MagicMock()
+        watch.playlist_service.get_playlist.return_value = FakePlaylist(id='PL_test')
+        watch.playlist_service.sync_playlist.return_value = FakeSyncResult(existing_videos=['failed'])
+        watch.run()
+
+        assert watch._retry_counts == {'failed': 1}
+        with mock_db.get_connection() as conn:
+            row = conn.execute('SELECT retry_video_ids FROM watch_rounds ORDER BY id DESC LIMIT 1').fetchone()
+            assert json.loads(row['retry_video_ids']) == ['failed']
 
 
 class TestJobManagerCommandConstruction:

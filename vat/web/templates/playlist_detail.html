@@ -287,6 +287,11 @@
                         <a href="/video/{{ video.id }}?from_playlist={{ playlist.id }}" class="text-blue-600 hover:underline">
                             {{ video.title or video.id }}
                         </a>
+                        {% if video.live_status == 'is_upcoming' %}
+                        <span class="ml-2 text-xs text-amber-700">未开播{% if video.release_time %} · {{ video.release_time | format_datetime }}{% endif %}</span>
+                        {% elif video.live_status == 'is_live' %}
+                        <span class="ml-2 text-xs text-red-700">直播中</span>
+                        {% endif %}
                         {% if video.unavailable %}
                         <span class="ml-2 px-1.5 py-0.5 text-xs bg-gray-200 text-gray-600 rounded">不可用</span>
                         {% endif %}

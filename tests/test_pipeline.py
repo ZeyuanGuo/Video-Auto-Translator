@@ -12,6 +12,7 @@ import logging
 import copy
 import pytest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from vat.database import Database
 from vat.models import (
@@ -168,6 +169,22 @@ class TestVideoProcessorInterface:
                        '_run_optimize', '_run_translate', '_run_embed', '_run_upload']:
             assert method in members, f"缺少方法 {method}"
 
+    def test_processor_preserves_parent_cuda_visibility(self, tmp_path, monkeypatch):
+        from vat.pipeline.executor import VideoProcessor
+        from vat.config import load_config
+
+        config = load_config()
+        db_path = str(tmp_path / "visibility.db")
+        config.storage.database_path = db_path
+        config.storage.output_dir = str(tmp_path / "outputs")
+        db = Database(db_path, output_base_dir=config.storage.output_dir)
+        db.add_video(Video(id="visible", source_type=SourceType.YOUTUBE, source_url="https://youtube.com/watch?v=visible"))
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+
+        VideoProcessor(video_id="visible", config=config, gpu_id=0)
+
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "2"
+
 
 # ==================== VideoProcessor.process() 调度逻辑 mock 测试 ====================
 
@@ -282,6 +299,10 @@ def _make_real_vp(
     config.storage.database_path = db_path
     config.storage.output_dir = str(tmp_path / "outputs")
     config.storage.cache_dir = str(tmp_path / "cache")
+    # Test doubles often write non-media sentinel bytes; quality-gate tests
+    # opt in explicitly below instead of making unrelated stage contracts
+    # depend on ffprobe availability.
+    config.downloader.youtube.min_height = 0
 
     processor = VideoProcessor(video_id=video_id, config=config, playlist_id=playlist_id)
     processor.progress_callback = lambda _msg: None
@@ -331,6 +352,16 @@ class TestProcessOrchestration:
         # force 模式下 download 应被重新执行
         vp._run_download.assert_called_once()
         vp._run_whisper.assert_called_once()
+
+    def test_direct_processor_force_invalidates_downstream_tasks(self, tmp_path):
+        vp, db = _make_vp(tmp_path, force=True)
+        for step in DEFAULT_STAGE_SEQUENCE:
+            db.update_task_status("test_vid", step, TaskStatus.COMPLETED)
+        vp._run_split = MagicMock(return_value=True)
+
+        assert vp.process(steps=[TaskStep.SPLIT.value]) is True
+        assert db.is_step_satisfied("test_vid", TaskStep.OPTIMIZE) is False
+        assert db.is_step_satisfied("test_vid", TaskStep.TRANSLATE) is False
 
     def test_failure_stops_pipeline(self, tmp_path):
         """某步骤失败后应停止后续步骤"""
@@ -542,6 +573,135 @@ class TestPassthroughExecutionSemantics:
         assert db.get_task("test_vid", TaskStep.UPLOAD).status == TaskStatus.COMPLETED
 
 
+class TestNoSpeechEmbedOutput:
+    @pytest.mark.parametrize("gpu_id", [None, 0])
+    def test_single_video_keeps_strict_single_encoder_path(self, tmp_path, monkeypatch, gpu_id):
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.embedder.use_gpu = True
+        processor.config.embedder.embed_mode = "hard"
+        processor.total_videos = 1
+        processor.gpu_id = gpu_id
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        source = processor.output_dir / "original.mp4"
+        source.write_bytes(b"source-video")
+        (processor.output_dir / "translated.ass").write_text("subtitle", encoding="utf-8")
+        monkeypatch.setattr(processor, "_is_no_speech", lambda: False)
+        captured = []
+
+        def single_pass(**kwargs):
+            captured.append(kwargs)
+            kwargs["output_path"].write_bytes(b"single-pass-output")
+            return True
+
+        monkeypatch.setattr(processor.ffmpeg, "embed_subtitle_hard", single_pass)
+        monkeypatch.setattr(processor.ffmpeg, "embed_subtitle_hard_chunked", lambda **kw: pytest.fail("must not chunk"))
+
+        assert processor._run_embed() is True
+        assert len(captured) == 1
+        assert captured[0]["video_path"] == source
+        assert captured[0]["gpu_device"] == ("auto" if gpu_id is None else f"cuda:{gpu_id}")
+        assert ".embed.part." in captured[0]["output_path"].name
+        assert (processor.output_dir / "final.mp4").read_bytes() == b"single-pass-output"
+
+    def test_no_speech_copy_uses_configured_container(self, tmp_path):
+        from vat.pipeline.exceptions import EmbedError
+
+        processor, _, _ = _make_real_vp(
+            tmp_path,
+            video_metadata={"no_speech": True},
+        )
+        processor.config.embedder.output_container = "mkv"
+        source = processor.output_dir / "original.webm"
+        source.write_bytes(b"webm-content")
+
+        assert processor._run_embed() is True
+        assert (processor.output_dir / "final.mkv").read_bytes() == b"webm-content"
+        assert not (processor.output_dir / "final.mp4").exists()
+
+        source.unlink()
+        with pytest.raises(EmbedError, match="缺少原始视频"):
+            processor._run_embed()
+
+    def test_embed_rejects_success_without_nonempty_output(self, tmp_path):
+        from vat.pipeline.exceptions import EmbedError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        source = processor.output_dir / "original.mp4"
+        source.write_bytes(b"source")
+        (processor.output_dir / "translated.ass").write_text("ass", encoding="utf-8")
+        processor.config.embedder.embed_mode = "soft"
+
+        class _FakeFFmpeg:
+            def embed_subtitle_soft(self, **kwargs):
+                return True
+
+        processor._ffmpeg = _FakeFFmpeg()
+        with pytest.raises(EmbedError, match="输出文件为空"):
+            processor._run_embed()
+
+    def test_embed_failure_does_not_replace_existing_final_or_leave_part(self, tmp_path):
+        from vat.pipeline.exceptions import EmbedError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        source = processor.output_dir / "original.mp4"
+        final = processor.output_dir / "final.mp4"
+        source.write_bytes(b"source")
+        final.write_bytes(b"previous-final")
+        (processor.output_dir / "translated.ass").write_text("ass", encoding="utf-8")
+
+        class _FailingFFmpeg:
+            def embed_subtitle_hard(self, **kwargs):
+                kwargs["output_path"].write_bytes(b"partial-new-output")
+                return False
+
+        processor._ffmpeg = _FailingFFmpeg()
+        with pytest.raises(EmbedError, match="字幕嵌入失败"):
+            processor._run_embed()
+
+        assert final.read_bytes() == b"previous-final"
+        assert not list(processor.output_dir.glob(".*.embed.part.*"))
+
+
+class TestTranslationPublication:
+    @pytest.mark.parametrize("mode", ["success", "empty", "ass_error"])
+    def test_validate_before_replacing_translated_subtitles(self, tmp_path, monkeypatch, mode):
+        from vat.asr import ASRData, ASRDataSeg
+        from vat.pipeline.exceptions import TranslateError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        source = ASRData([ASRDataSeg("source", 0, 1000)])
+        source.save(str(processor.output_dir / "original.srt"))
+        old_srt = processor.output_dir / "translated.srt"
+        old_ass = processor.output_dir / "translated.ass"
+        old_srt.write_text("previous srt", encoding="utf-8")
+        old_ass.write_text("previous ass", encoding="utf-8")
+        translated = ASRData([]) if mode == "empty" else source
+        processor._create_translator = MagicMock(
+            return_value=MagicMock(translate_subtitle=MagicMock(return_value=translated))
+        )
+        processor._get_scene_prompt = MagicMock(return_value="")
+        processor._save_stage_model_info = MagicMock()
+        monkeypatch.setattr("vat.asr.subtitle.get_subtitle_style", lambda *args, **kwargs: None)
+        save = ASRData.save
+
+        def controlled_save(data, path, **kwargs):
+            if mode == "ass_error" and Path(path).suffix == ".ass":
+                raise RuntimeError("ASS generation failed")
+            return save(data, path, **kwargs)
+
+        monkeypatch.setattr(ASRData, "save", controlled_save)
+        if mode == "success":
+            assert processor._run_translate() is True
+            assert len(ASRData.from_subtitle_file(str(old_srt))) == 1
+            assert len(ASRData.from_subtitle_file(str(old_ass))) > 0
+        else:
+            with pytest.raises(TranslateError):
+                processor._run_translate()
+            assert old_srt.read_text(encoding="utf-8") == "previous srt"
+            assert old_ass.read_text(encoding="utf-8") == "previous ass"
+        assert not list(processor.output_dir.glob(".translate-*"))
+
+
 class TestConfigIsolationContracts:
     """VideoProcessor 不应污染调用方共享配置。"""
 
@@ -685,6 +845,35 @@ class TestVideoMetadataHelpers:
 
         assert processor._is_no_speech() is True
 
+    def test_set_no_speech_flag_merges_latest_metadata(self, tmp_path):
+        processor, database, _ = _make_real_vp(
+            tmp_path,
+            video_metadata={"no_speech": True, "vocal_separation_used": True},
+        )
+
+        processor._set_no_speech_flag(False)
+
+        metadata = database.get_video("test_vid").metadata
+        assert "no_speech" not in metadata
+        assert metadata["vocal_separation_used"] is True
+
+    def test_force_embed_refreshes_existing_no_speech_final(self, tmp_path):
+        """强制重跑无人声嵌入时不能继续上传旧的 final.mp4。"""
+        processor, database, _ = _make_real_vp(
+            tmp_path,
+            video_metadata={"no_speech": True},
+        )
+        processor.force = True
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+        original = processor.output_dir / "original.mp4"
+        final = processor.output_dir / "final.mp4"
+        original.write_bytes(b"new-source")
+        final.write_bytes(b"old-output")
+        processor.progress_callback = lambda _message: None
+
+        assert processor._run_embed() is True
+        assert final.read_bytes() == b"new-source"
+
     def test_is_shorts_video_detects_shorts_playlist_suffix(self, tmp_path):
         processor, database, _ = _make_real_vp(
             tmp_path,
@@ -724,7 +913,199 @@ class TestExecuteStepDispatch:
             vp._execute_step(fake_step)
 
 
+class TestSplitStageContracts:
+    def test_split_forwards_chunk_concurrency_and_caches_it(self, tmp_path, monkeypatch):
+        from vat.asr import ASRData, ASRDataSeg
+
+        processor, database, _ = _make_real_vp(tmp_path)
+        processor.config.asr.split.enable = True
+        processor.config.asr.split.enable_chunking = True
+        processor.config.asr.split.chunk_min_threshold = 1
+        processor.config.asr.split.chunk_concurrency = 4
+        processor.config.is_stage_llm_available = lambda _stage: True
+        processor.config.get_stage_llm_credentials = lambda _stage: {
+            "model": "split-model",
+            "api_key": "split-key",
+            "base_url": "https://llm.example/v1",
+        }
+        raw_srt = processor.output_dir / "original_raw.srt"
+        ASRData([ASRDataSeg("甲", 0, 100)]).save(str(raw_srt))
+        captured = {}
+
+        class _FakeChunkedSplitter:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def split(self, asr_data, progress_callback=None):
+                return asr_data
+
+        import importlib
+        chunked_split_module = importlib.import_module("vat.asr.chunked_split")
+        monkeypatch.setattr(chunked_split_module, "ChunkedSplitter", _FakeChunkedSplitter)
+
+        assert processor._run_split() is True
+        assert captured["chunk_concurrency"] == 4
+        cache = database.get_video("test_vid").metadata
+        assert cache["stage_models"]["split"]["model"] == "split-model"
+        from vat.utils.cache_metadata import CacheMetadata
+        split_snapshot = CacheMetadata.load(processor.output_dir).substeps["split"]
+        assert split_snapshot.config_snapshot["chunk_concurrency"] == 4
+
+
 class TestDownloadStageContracts:
+    def test_run_download_rejects_lower_result_when_higher_stream_was_visible(self, tmp_path, monkeypatch):
+        from vat.pipeline.exceptions import DownloadError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        video_file = processor.output_dir / "video.mp4"
+        video_file.write_bytes(b"00")
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, source_url, output_dir, **kwargs):
+                return {
+                    "video_path": str(video_file),
+                    "title": "title",
+                    "metadata": {"duration": 120, "available_max_height": 1080},
+                    "subtitles": {},
+                }
+
+        processor._downloader = _FakeDownloader()
+        monkeypatch.setattr("subprocess.check_output", lambda *args, **kwargs: "360\n")
+        with pytest.raises(DownloadError, match="最高质量"):
+            processor._run_download()
+
+    def test_cache_input_fingerprint_changes_when_upstream_media_changes(self, tmp_path):
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+        source = processor.output_dir / "original.mp4"
+        source.write_bytes(b"first")
+        first = processor._with_cache_input_fingerprint("whisper", {"model": "x"})
+        source.write_bytes(b"second-source")
+        second = processor._with_cache_input_fingerprint("whisper", {"model": "x"})
+
+        assert first["_input_fingerprint"] != second["_input_fingerprint"]
+
+    def test_split_enabled_without_llm_fails_instead_of_pretending_completed(self, tmp_path):
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+        from vat.asr import ASRData, ASRDataSeg
+        ASRData([ASRDataSeg("原文", 0, 1000)]).save(
+            str(processor.output_dir / "original_raw.srt")
+        )
+        processor.config.asr.split.enable = True
+        processor.config.is_stage_llm_available = lambda _stage: False
+        from vat.pipeline.exceptions import ASRError
+        with pytest.raises(ASRError, match="LLM 配置不完整"):
+            processor._run_split()
+
+    def test_download_publishes_current_source_over_stale_original(self, tmp_path):
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.downloader.youtube.min_height = 0
+        processor.config.downloader.youtube.require_best_quality = False
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+        stale = processor.output_dir / "original.mp4"
+        stale.write_bytes(b"old")
+        current = processor.output_dir / "downloaded.webm"
+        current.write_bytes(b"new")
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, source_url, output_dir, **kwargs):
+                return {
+                    "video_path": str(current),
+                    "title": "title",
+                    "metadata": {"duration": 0},
+                    "subtitles": {},
+                }
+
+        processor._downloader = _FakeDownloader()
+        processor._download_thumbnail = lambda *_args, **_kwargs: None
+        assert processor._run_download() is True
+        assert (processor.output_dir / "original.webm").read_bytes() == b"new"
+        assert not stale.exists()
+
+    def test_run_download_rejects_media_shorter_than_source_metadata(self, tmp_path, monkeypatch):
+        from vat.pipeline.exceptions import DownloadError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.downloader.youtube.min_height = 0
+        video_file = processor.output_dir / "video.mp4"
+        video_file.write_bytes(b"00")
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, source_url, output_dir, **kwargs):
+                return {
+                    "video_path": str(video_file),
+                    "title": "title",
+                    "metadata": {"duration": 120},
+                    "subtitles": {},
+                }
+
+            @staticmethod
+            def probe_video_metadata(path):
+                return {"duration": 60}
+
+        processor._downloader = _FakeDownloader()
+        with pytest.raises(DownloadError, match="时长过短"):
+            processor._run_download()
+
+    def test_run_download_short_video_uses_relative_duration_tolerance(self, tmp_path):
+        from vat.pipeline.exceptions import DownloadError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.downloader.youtube.min_height = 0
+        processor.config.downloader.youtube.duration_tolerance_seconds = 30
+        video_file = processor.output_dir / "video.mp4"
+        video_file.write_bytes(b"00")
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, source_url, output_dir, **kwargs):
+                return {
+                    "video_path": str(video_file),
+                    "title": "title",
+                    "metadata": {"duration": 20},
+                    "subtitles": {},
+                }
+
+            @staticmethod
+            def probe_video_metadata(path):
+                return {"duration": 1}
+
+        processor._downloader = _FakeDownloader()
+        with pytest.raises(DownloadError, match="时长过短"):
+            processor._run_download()
+
+    def test_run_download_rejects_resolution_below_configured_floor(self, tmp_path, monkeypatch):
+        from vat.pipeline.exceptions import DownloadError
+
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.downloader.youtube.min_height = 720
+        video_file = processor.output_dir / "video.mp4"
+        video_file.write_bytes(b"00")
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, source_url, output_dir, **kwargs):
+                return {
+                    "video_path": str(video_file),
+                    "title": "title",
+                    "metadata": {"duration": 120},
+                    "subtitles": {},
+                }
+
+        processor._downloader = _FakeDownloader()
+        monkeypatch.setattr("subprocess.check_output", lambda *args, **kwargs: "360\n")
+        with pytest.raises(DownloadError, match="分辨率过低"):
+            processor._run_download()
+
     def test_run_download_fails_when_guaranteed_field_missing(self, tmp_path, monkeypatch):
         from vat.pipeline.exceptions import DownloadError
 
@@ -854,11 +1235,182 @@ class TestDownloadStageContracts:
         video = db.get_video("test_vid")
         assert video.metadata["translated"] == {"title_translated": "旧翻译"}
 
+    def test_download_thumbnail_uses_downloader_proxy_lane(self, tmp_path, monkeypatch):
+        """封面请求必须和视频下载共用 downloader 代理，而不是 LLM lane。"""
+        from types import SimpleNamespace
+        import requests
+        from vat.pipeline.executor import VideoProcessor
+
+        processor = VideoProcessor.__new__(VideoProcessor)
+        processor.output_dir = tmp_path
+        processor.config = SimpleNamespace(get_stage_proxy=MagicMock(return_value="http://video:7890"))
+        processor.progress_callback = MagicMock()
+        processor.logger = MagicMock()
+
+        captured = {}
+
+        def fake_get(url, **kwargs):
+            captured.update(kwargs)
+            raise requests.RequestException("offline test")
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        processor._download_thumbnail("https://img.example/maxresdefault.jpg")
+
+        processor.config.get_stage_proxy.assert_called_once_with("downloader")
+        assert captured["proxies"] == {
+            "http": "http://video:7890",
+            "https": "http://video:7890",
+        }
+
+    def test_upload_fails_fast_when_template_requires_missing_translation(self, tmp_path):
+        processor, _db, config = _make_real_vp(tmp_path, video_metadata={"uploader": "频道"})
+        (processor.output_dir / "final.mp4").write_bytes(b"video")
+        cookie_file = tmp_path / "bilibili.json"
+        cookie_file.write_text("{}", encoding="utf-8")
+        config.uploader.bilibili.cookies_file = str(cookie_file)
+
+        from vat.pipeline.exceptions import UploadError
+
+        with pytest.raises(UploadError, match="视频信息翻译标题"):
+            processor._run_upload()
+
+    def test_upload_prefers_configured_final_container(self, tmp_path, monkeypatch):
+        """旧 final.mp4 不能覆盖当前配置生成的 final.mkv。"""
+        processor, _db, config = _make_real_vp(
+            tmp_path,
+            video_metadata={
+                "uploader": "频道",
+                "translated": {
+                    "title_translated": "可上传标题",
+                    "description_translated": "可上传简介",
+                },
+            },
+        )
+        processor.config.embedder.output_container = "mkv"
+        processor.config.uploader.bilibili.cookies_file = str(tmp_path / "bilibili.json")
+        processor.config.uploader.bilibili.auto_cover = False
+        processor.config.uploader.bilibili.season_id = None
+        (tmp_path / "bilibili.json").write_text("{}", encoding="utf-8")
+        (processor.output_dir / "final.mp4").write_bytes(b"stale-mp4")
+        (processor.output_dir / "final.mkv").write_bytes(b"current-mkv")
+        observed = {}
+
+        class _Uploader:
+            def __init__(self, **kwargs):
+                pass
+
+            def upload(self, **kwargs):
+                observed["video_path"] = Path(kwargs["video_path"])
+                return SimpleNamespace(success=True, bvid="BV1test", aid=123, error="")
+
+        monkeypatch.setattr("vat.uploaders.bilibili.BILIUP_AVAILABLE", True)
+        monkeypatch.setattr("vat.uploaders.bilibili.BilibiliUploader", _Uploader)
+
+        assert processor._run_upload() is True
+        assert observed["video_path"].name == "final.mkv"
+
+    def test_upload_blocks_duplicate_when_previous_submission_is_ambiguous(self, tmp_path):
+        """同一文件的未确认投稿不能自动重复提交。"""
+        processor, db, config = _make_real_vp(
+            tmp_path,
+            video_metadata={
+                "uploader": "频道",
+                "translated": {
+                    "title_translated": "可上传标题",
+                    "description_translated": "可上传简介",
+                },
+            },
+        )
+        processor.config.uploader.bilibili.cookies_file = str(tmp_path / "bilibili.json")
+        processor.config.uploader.bilibili.auto_cover = False
+        (tmp_path / "bilibili.json").write_text("{}", encoding="utf-8")
+        final = processor.output_dir / "final.mp4"
+        final.write_bytes(b"video")
+        stat = final.stat()
+        db.update_video(
+            "test_vid",
+            metadata={
+                **(db.get_video("test_vid").metadata or {}),
+                "bilibili_ops": {
+                    "upload": {
+                        "state": "ambiguous",
+                        "final_path": str(final),
+                        "final_size": stat.st_size,
+                        "final_mtime_ns": stat.st_mtime_ns,
+                    }
+                },
+            },
+        )
+
+        from vat.pipeline.exceptions import UploadError
+
+        with pytest.raises(UploadError, match="阻止重复投稿"):
+            processor._run_upload()
+
+    def test_upload_cleans_temp_cover_when_uploader_raises(self, tmp_path, monkeypatch):
+        """上传异常时不能遗留 /tmp/cover_* 临时文件。"""
+        processor, _db, config = _make_real_vp(
+            tmp_path,
+            video_metadata={
+                "uploader": "频道",
+                "thumbnail": "https://img.example/thumb.jpg",
+                "translated": {
+                    "title_translated": "可上传标题",
+                    "description_translated": "可上传简介",
+                },
+            },
+        )
+        (processor.output_dir / "final.mp4").write_bytes(b"video")
+        cookie_file = tmp_path / "bilibili.json"
+        cookie_file.write_text("{}", encoding="utf-8")
+        config.uploader.bilibili.cookies_file = str(cookie_file)
+
+        from PIL import Image
+        import io
+        import requests
+
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (1, 1), color="white").save(image_buffer, format="JPEG")
+
+        class _Response:
+            content = image_buffer.getvalue()
+
+            def raise_for_status(self):
+                return None
+
+        monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _Response())
+        observed = {}
+
+        class _FailingUploader:
+            def __init__(self, **kwargs):
+                pass
+
+            def upload(self, **kwargs):
+                observed["cover_path"] = Path(kwargs["cover_path"])
+                raise RuntimeError("simulated upload failure")
+
+        monkeypatch.setattr("vat.uploaders.bilibili.BILIUP_AVAILABLE", True)
+        monkeypatch.setattr("vat.uploaders.bilibili.BilibiliUploader", _FailingUploader)
+
+        from vat.pipeline.exceptions import UploadError
+
+        with pytest.raises(UploadError, match="上传异常"):
+            processor._run_upload()
+
+        assert observed["cover_path"].exists() is False
+
 
 # ==================== Scheduler download_delay mock 测试 ====================
 
 class TestSchedulerDownloadDelay:
     """SingleGPUScheduler 视频间延迟"""
+
+    @pytest.fixture(autouse=True)
+    def mock_scheduler_gpu_visibility(self, monkeypatch):
+        monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+        monkeypatch.setattr('vat.utils.gpu.get_gpu_uuid', lambda gpu_id: f'GPU-{gpu_id}')
+        monkeypatch.setattr('vat.utils.gpu._assert_cuda_driver_uninitialized', lambda: None)
+        monkeypatch.setattr('vat.utils.gpu.get_visible_gpu_ids', lambda: [0, 2])
 
     @patch('vat.pipeline.scheduler.run_video_batch')
     def test_single_gpu_scheduler_delegates_to_shared_batch_runner(self, mock_run_batch, tmp_path):

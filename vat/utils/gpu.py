@@ -8,8 +8,13 @@ GPU 工具模块
 - 支持指定 GPU 或显式使用 CPU
 """
 
+import csv
+import ctypes
+import io
 import os
+import re
 import subprocess
+import uuid
 from dataclasses import dataclass
 from typing import List, Optional, Literal
 
@@ -27,6 +32,7 @@ class GPUInfo:
     memory_used_mb: int
     memory_free_mb: int
     utilization_percent: int  # GPU 核心利用率
+    uuid: str
     
     @property
     def memory_utilization_percent(self) -> float:
@@ -36,57 +42,158 @@ class GPUInfo:
         return (self.memory_used_mb / self.memory_total_mb) * 100
 
 
-def get_available_gpus() -> List[GPUInfo]:
-    """
-    获取所有可用 GPU 的信息
-    
-    Returns:
-        GPU 信息列表，按 index 排序
-        
-    Raises:
-        RuntimeError: 如果 nvidia-smi 不可用或执行失败
-    """
+def _run_nvidia_smi(arguments: List[str]) -> subprocess.CompletedProcess:
+    """Run a bounded NVML query, retaining stdout diagnostics on failure."""
     try:
-        result = subprocess.run(
-            [
-                'nvidia-smi',
-                '--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu',
-                '--format=csv,noheader,nounits'
-            ],
+        return subprocess.run(
+            ['nvidia-smi', *arguments],
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
             timeout=10
         )
-    except FileNotFoundError:
-        raise RuntimeError("nvidia-smi 不可用，无法检测 GPU")
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"nvidia-smi 执行失败: {e.stderr}")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("nvidia-smi 执行超时")
-    
+    except FileNotFoundError as exc:
+        raise RuntimeError("nvidia-smi 不可用，无法检测 GPU") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("nvidia-smi 执行超时") from exc
+
+
+def _parse_gpu_info(output: str) -> List[GPUInfo]:
+    """Parse the nvidia-smi CSV schema, preserving physical GPU identifiers."""
     gpus = []
-    for line in result.stdout.strip().split('\n'):
-        if not line.strip():
+    for parts in csv.reader(io.StringIO(output), skipinitialspace=True):
+        if not parts:
             continue
-        parts = [p.strip() for p in line.split(',')]
-        if len(parts) < 6:
-            continue
-        
         try:
+            if len(parts) != 7 or not parts[6].startswith("GPU-"):
+                raise ValueError("GPU CSV 字段或 UUID 无效")
             gpus.append(GPUInfo(
                 index=int(parts[0]),
                 name=parts[1],
                 memory_total_mb=int(parts[2]),
                 memory_used_mb=int(parts[3]),
                 memory_free_mb=int(parts[4]),
-                utilization_percent=int(parts[5]) if parts[5] else 0
+                utilization_percent=int(parts[5]) if parts[5] else 0,
+                uuid=parts[6],
             ))
         except (ValueError, IndexError) as e:
-            logger.warning(f"解析 GPU 信息失败: {line}, 错误: {e}")
-            continue
-    
+            logger.warning(f"解析 GPU 信息失败: {parts}, 错误: {e}")
     return sorted(gpus, key=lambda g: g.index)
+
+
+def _nvidia_smi_error(result: subprocess.CompletedProcess) -> str:
+    """Keep both output streams because driver errors can use either one."""
+    detail = '\n'.join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+    return detail or f"exit={result.returncode}"
+
+
+def get_available_gpus() -> List[GPUInfo]:
+    """Return healthy physical GPUs, isolating per-device NVML failures.
+
+    The bulk query is the normal path. If one broken device interrupts it,
+    enumerate the healthy handles and query each physical index separately.
+    Raise RuntimeError when detection fails for every device; never use CPU.
+    """
+    query_arguments = [
+        '--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,uuid',
+        '--format=csv,noheader,nounits',
+    ]
+    result = _run_nvidia_smi(query_arguments)
+    if result.returncode == 0:
+        return _parse_gpu_info(result.stdout)
+
+    detail = _nvidia_smi_error(result)
+    logger.warning("GPU 批量查询失败，逐卡检测健康设备: %s", detail)
+    inventory = _run_nvidia_smi(['-L'])
+    # UUID-based nvidia-smi lookup may enumerate the broken card again, so
+    # target the physical numeric indices reported by the inventory instead.
+    indices = re.findall(r'^GPU (\d+):.*\(UUID: GPU-[^)]+\)', inventory.stdout, re.MULTILINE)
+    gpus = []
+    for index in indices:
+        try:
+            per_gpu = _run_nvidia_smi(['-i', index, *query_arguments])
+        except RuntimeError as exc:
+            logger.warning("跳过异常 GPU %s: %s", index, exc)
+            continue
+        if per_gpu.returncode != 0:
+            logger.warning(
+                "跳过异常 GPU %s: %s", index,
+                _nvidia_smi_error(per_gpu),
+            )
+            continue
+        gpus.extend(_parse_gpu_info(per_gpu.stdout))
+    if not gpus:
+        inventory_detail = _nvidia_smi_error(inventory)
+        raise RuntimeError(f"nvidia-smi 无法检测健康 GPU: {detail}; {inventory_detail}")
+    return sorted(gpus, key=lambda gpu: gpu.index)
+
+
+def _get_cuda_device_uuids() -> List[str]:
+    """Read CUDA's visible logical order without importing or allocating torch."""
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError as exc:
+        raise RuntimeError(f"无法加载 CUDA 驱动: {exc}") from exc
+    driver.cuInit.argtypes = [ctypes.c_uint]
+    driver.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    driver.cuDeviceGetUuid.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+    def check_result(result: int, operation: str) -> None:
+        if result != 0:
+            raise RuntimeError(f"CUDA 驱动调用 {operation} 失败: error={result}")
+
+    check_result(driver.cuInit(0), "cuInit")
+    count = ctypes.c_int()
+    check_result(driver.cuDeviceGetCount(ctypes.byref(count)), "cuDeviceGetCount")
+    device_uuids = []
+    for index in range(count.value):
+        device_uuid = (ctypes.c_ubyte * 16)()
+        check_result(driver.cuDeviceGetUuid(device_uuid, index), "cuDeviceGetUuid")
+        device_uuids.append("GPU-" + str(uuid.UUID(bytes=bytes(device_uuid))))
+    return device_uuids
+
+
+def get_cuda_device_index(gpu_id: int) -> int:
+    """Map a physical nvidia-smi index to the current CUDA logical index.
+
+    CUDA can omit failed cards and reorder or restrict healthy cards. UUID is
+    the identity boundary; a physical numeric index is not a CUDA ordinal.
+    Raise when the selected device is unhealthy or not visible to CUDA.
+    """
+    gpu_uuid = get_gpu_uuid(gpu_id)
+    visible_uuids = _get_cuda_device_uuids()
+    try:
+        return visible_uuids.index(gpu_uuid)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"GPU {gpu_id} ({gpu_uuid}) 不在 CUDA 可见设备中: {visible_uuids}"
+        ) from exc
+
+
+def get_gpu_uuid(gpu_id: int) -> str:
+    """Return the stable UUID for a healthy physical GPU, or fail fast."""
+    gpu = get_gpu_info(gpu_id)
+    if gpu is None:
+        raise RuntimeError(f"指定的 GPU {gpu_id} 不存在或不可用")
+    return gpu.uuid
+
+
+def get_visible_gpu_ids() -> List[int]:
+    """Return healthy physical GPU IDs allowed by CUDA's current visibility.
+
+    Numeric masks address CUDA ordinals, not nvidia-smi indices. Resolve the
+    visible driver UUIDs instead of interpreting mask tokens as physical IDs.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None and visible.strip() in ("", "-1"):
+        return []
+    gpus = get_available_gpus()
+    physical_ids = {gpu.uuid: gpu.index for gpu in gpus}
+    visible_uuids = _get_cuda_device_uuids()
+    try:
+        return [physical_ids[device_uuid] for device_uuid in visible_uuids]
+    except KeyError as exc:
+        raise RuntimeError(f"CUDA 可见设备无法对应到健康物理 GPU: {exc.args[0]}") from exc
 
 
 def get_gpu_info(gpu_id: int) -> Optional[GPUInfo]:
@@ -124,6 +231,7 @@ def select_best_gpu(
     
     try:
         gpus = get_available_gpus()
+        visible_ids = set(get_visible_gpu_ids())
     except RuntimeError as e:
         logger.error(f"无法获取 GPU 信息: {e}")
         return None
@@ -132,6 +240,7 @@ def select_best_gpu(
     candidates = [
         gpu for gpu in gpus
         if gpu.index not in excluded
+        and gpu.index in visible_ids
         and gpu.memory_free_mb >= min_free_memory_mb
     ]
     
@@ -227,6 +336,8 @@ def resolve_gpu_device(
             raise RuntimeError(
                 f"指定的 GPU {gpu_id} 不存在。可用 GPU: {available_ids}"
             )
+        if "CUDA_VISIBLE_DEVICES" in os.environ and gpu_id not in get_visible_gpu_ids():
+            raise RuntimeError(f"指定的 GPU {gpu_id} 不在父进程 CUDA 可见设备中")
         
         logger.info(
             f"使用指定 GPU {gpu_id} ({gpu_info.name}), "
@@ -240,6 +351,8 @@ def resolve_gpu_device(
         gpu_info = get_gpu_info(gpu_id)
         if gpu_info is None:
             raise RuntimeError(f"指定的 GPU {gpu_id} 不存在")
+        if "CUDA_VISIBLE_DEVICES" in os.environ and gpu_id not in get_visible_gpu_ids():
+            raise RuntimeError(f"指定的 GPU {gpu_id} 不在父进程 CUDA 可见设备中")
         return ("cuda", gpu_id)
     
     raise ValueError(
@@ -252,14 +365,32 @@ def set_cuda_visible_devices(gpu_id: Optional[int]) -> None:
     """
     设置 CUDA_VISIBLE_DEVICES 环境变量
     
-    注意：此函数应在子进程启动前调用，对已加载的 PyTorch 无效。
+    只能在 CUDA 驱动初始化前调用；初始化后修改掩码会造成错误选卡。
     
     Args:
         gpu_id: GPU 索引，None 表示不设置
     """
     if gpu_id is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        logger.debug(f"设置 CUDA_VISIBLE_DEVICES={gpu_id}")
+        gpu_uuid = get_gpu_uuid(gpu_id)
+        _assert_cuda_driver_uninitialized()
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+        logger.debug(f"设置 CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']}")
+
+
+def _assert_cuda_driver_uninitialized() -> None:
+    """Refuse masks that the already-initialized CUDA driver would ignore."""
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError as exc:
+        raise RuntimeError(f"无法加载 CUDA 驱动: {exc}") from exc
+    driver.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    context = ctypes.c_void_p()
+    result = driver.cuCtxGetCurrent(ctypes.byref(context))
+    if result != 3:  # CUDA_ERROR_NOT_INITIALIZED
+        raise RuntimeError(
+            "CUDA 驱动已经初始化或状态异常，不能修改 CUDA_VISIBLE_DEVICES。"
+            f"请使用新的子进程建立 UUID 掩码: error={result}"
+        )
 
 
 def get_gpu_for_subprocess(
@@ -286,7 +417,9 @@ def get_gpu_for_subprocess(
     env = os.environ.copy()
     
     if gpu_id is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        if "CUDA_VISIBLE_DEVICES" in os.environ and gpu_id not in get_visible_gpu_ids():
+            raise RuntimeError(f"子进程 GPU {gpu_id} 不在父进程 CUDA 可见设备中")
+        env["CUDA_VISIBLE_DEVICES"] = get_gpu_uuid(gpu_id)
     elif device_str == "cpu":
         # CPU 模式：设置为空字符串禁用 GPU
         env["CUDA_VISIBLE_DEVICES"] = ""

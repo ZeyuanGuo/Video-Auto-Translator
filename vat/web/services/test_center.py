@@ -15,11 +15,18 @@ import threading
 import time
 import traceback
 import wave
+import ipaddress
+import hashlib
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
+import requests
+from io import StringIO
+from ruamel.yaml import YAML
+from urllib.parse import urlparse, urlunparse
 
 from vat.asr.split import build_split_llm_request
 from vat.asr.model_source import (
@@ -28,7 +35,7 @@ from vat.asr.model_source import (
     resolve_faster_whisper_repo_id,
 )
 from vat.asr.whisper_wrapper import WhisperASR
-from vat.config import Config, build_starter_config, load_config
+from vat.config import DIRECT_PROXY_SENTINEL, Config, build_starter_config, load_config
 from vat.llm.client import call_llm, reset_llm_runtime_state
 from vat.llm.prompts import reload_cache as reload_prompt_cache
 from vat.llm.scene_identifier import SceneIdentifier
@@ -78,6 +85,33 @@ _DEFAULT_PREVIEW_INPUTS: Dict[str, Dict[str, Any]] = {
         "uploader": "白上フブキ",
         "default_tid": 21,
     },
+}
+
+_NETWORK_TARGETS = (
+    {"id": "youtube", "label": "YouTube", "stage": "downloader", "url": "https://www.youtube.com/robots.txt"},
+    {"id": "huggingface", "label": "Hugging Face", "stage": "downloader", "url": "https://huggingface.co/robots.txt"},
+    {"id": "translate", "label": "翻译 LLM", "stage": "translate", "url": ""},
+    {"id": "bilibili", "label": "Bilibili", "stage": "uploader", "url": "https://api.bilibili.com/x/web-interface/nav"},
+)
+
+_NETWORK_STAGES = {
+    "downloader",
+    "uploader",
+    "split",
+    "translate",
+    "optimize",
+    "scene_identify",
+    "video_info_translate",
+}
+
+_NETWORK_STAGE_LABELS = {
+    "downloader": "下载 / YouTube",
+    "uploader": "Bilibili 上传",
+    "split": "字幕断句",
+    "translate": "字幕翻译",
+    "optimize": "字幕优化",
+    "scene_identify": "场景识别",
+    "video_info_translate": "视频信息翻译",
 }
 
 _UPLOAD_REFERENCE_DESCRIPTIONS = {
@@ -398,10 +432,8 @@ def save_main_config_form_data(updates: Dict[str, Any]) -> Dict[str, Any]:
         current = _load_config_dict_from_text(config_path.read_text(encoding="utf-8"))
     else:
         current = _load_config_dict_from_text(source_path.read_text(encoding="utf-8"))
-    updated = copy.deepcopy(current)
-    for path, value in updates.items():
-        _set_nested_value(updated, path, value)
-    yaml_text = yaml.dump(updated, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    source_text = config_path.read_text(encoding="utf-8") if config_path.exists() else source_path.read_text(encoding="utf-8")
+    yaml_text = _render_form_updates_preserving_comments(source_text, updates)
     result = save_main_config_text(yaml_text)
     result["applied_updates"] = updates
     return result
@@ -413,14 +445,33 @@ def save_upload_config_form_data(updates: Dict[str, Any]) -> Dict[str, Any]:
         current = _load_upload_config_dict_from_text(config_path.read_text(encoding="utf-8"))
     else:
         current = UploadConfig().to_dict()
-    updated = copy.deepcopy(current)
-    for path, value in updates.items():
-        _set_nested_value(updated, path, value)
-    UploadConfig.from_dict(copy.deepcopy(updated))
-    yaml_text = yaml.dump(updated, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    source_text = (
+        config_path.read_text(encoding="utf-8")
+        if config_path.exists()
+        else yaml.safe_dump(current, allow_unicode=True, sort_keys=False)
+    )
+    yaml_text = _render_form_updates_preserving_comments(source_text, updates)
+    UploadConfig.from_dict(copy.deepcopy(_load_upload_config_dict_from_text(yaml_text)))
     result = save_upload_config_text(yaml_text)
     result["applied_updates"] = updates
     return result
+
+
+def _render_form_updates_preserving_comments(source_text: str, updates: Dict[str, Any]) -> str:
+    """Apply nested form edits with a round-trip YAML emitter.
+
+    PyYAML's dump rebuilds the document and discards comments. ruamel's
+    round-trip mode retains comments, quoted scalars, and ordering while still
+    validating the resulting YAML before it is written.
+    """
+    parser = YAML(typ="rt")
+    parser.preserve_quotes = True
+    data = parser.load(source_text) or {}
+    for path, value in updates.items():
+        _set_nested_value(data, path, value)
+    output = StringIO()
+    parser.dump(data, output)
+    return output.getvalue()
 
 
 def restore_main_config_backup(backup_name: str) -> Dict[str, Any]:
@@ -468,8 +519,8 @@ def _build_stage_target(
         "label": label,
         "provider": provider,
         "model": model,
-        "base_url": base_url,
-        "proxy": proxy or "",
+        "base_url": _redact_url(base_url),
+        "proxy": _redact_proxy(proxy),
         "api_key_configured": bool(api_key),
         "api_key_masked": _mask_secret(api_key),
     }
@@ -583,12 +634,12 @@ def _build_llm_reproduction(target: Dict[str, Any], request_payload: Dict[str, A
     body = {key: value for key, value in body.items() if value is not None}
 
     if target["provider"] == "openai_compatible":
-        base_url = request_payload["base_url"].rstrip("/")
+        base_url = _redact_url(request_payload["base_url"]).rstrip("/")
         endpoint = f"{base_url}/chat/completions"
         if request_payload.get("api_key"):
-            headers["Authorization"] = f"Bearer {request_payload['api_key']}"
+            headers["Authorization"] = "Bearer <API_KEY>"
     else:
-        endpoint = request_payload["base_url"] or "<需要按当前 provider 手动补 endpoint>"
+        endpoint = _redact_url(request_payload["base_url"]) or "<需要按当前 provider 手动补 endpoint>"
 
     curl_parts = [
         "curl -X POST",
@@ -602,6 +653,7 @@ def _build_llm_reproduction(target: Dict[str, Any], request_payload: Dict[str, A
         "headers": headers,
         "body": body,
         "curl_command": " ".join(curl_parts),
+        "proxy": _redact_proxy(request_payload.get("proxy")),
     }
 
 
@@ -679,6 +731,316 @@ def run_all_llm_connectivity_tests() -> Dict[str, Any]:
     }
 
 
+def _redact_url(url: str) -> str:
+    """返回可展示的 URL，去除凭据、查询参数和 fragment。"""
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return urlunparse((parsed.scheme, host, parsed.path, "", "", ""))
+
+
+def _redact_proxy(proxy: Optional[str]) -> str:
+    """在 Web 返回值中隐藏代理凭据。"""
+    if not proxy:
+        return ""
+    parsed = urlparse(proxy)
+    if not parsed.scheme or not parsed.netloc:
+        return "***"
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    if parsed.username or parsed.password:
+        return f"{parsed.scheme}://***@{host}"
+    return f"{parsed.scheme}://{host}"
+
+
+def _network_request(
+    url: str,
+    proxy: Optional[str],
+    headers: Optional[Dict[str, str]] = None,
+    *,
+    inherit_env: bool = False,
+) -> Dict[str, Any]:
+    """Probe one URL with an explicit route or the configured host environment."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"网络测试地址必须是 HTTP(S) URL: {url}")
+    hostname = (parsed.hostname or "").strip().lower()
+    if parsed.username or parsed.password:
+        raise ValueError("网络测试地址不能包含 URL 用户凭据")
+    if hostname in {"localhost", "localhost.localdomain"}:
+        raise ValueError("网络测试不允许访问 localhost")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+    if address is not None and (address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified):
+        raise ValueError("网络测试不允许访问本机或内网地址")
+    started = time.perf_counter()
+    session = requests.Session()
+    session.trust_env = inherit_env
+    if proxy:
+        session.proxies.update({"http": proxy, "https": proxy})
+    try:
+        response = session.get(
+            url,
+            headers=headers or {"User-Agent": "VAT-network-test/1.0"},
+            timeout=(5, 15),
+            allow_redirects=True,
+        )
+        # HTTP 错误说明链路已到达，但不是一个可用的目标接口；二者必须
+        # 分开返回，否则 401/403/404/429 会在页面上被误报为“成功”。
+        reachable = 100 <= response.status_code < 600
+        usable = 200 <= response.status_code < 400
+        return {
+            "ok": usable,
+            "reachable": reachable,
+            "usable": usable,
+            "status_code": response.status_code,
+            "final_url": _redact_url(response.url),
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "error": None,
+        }
+    except requests.RequestException as exc:
+        error = str(exc).replace(url, _redact_url(url))
+        if proxy:
+            error = error.replace(proxy, _redact_proxy(proxy))
+        return {
+            "ok": False,
+            "reachable": False,
+            "usable": False,
+            "status_code": None,
+            "final_url": "",
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "error": f"{type(exc).__name__}: {error}",
+        }
+    finally:
+        session.close()
+
+
+def _network_target(target_id: str, url: str = "", stage: str = "") -> Dict[str, Any]:
+    config = get_web_config()
+    target = next((item for item in _NETWORK_TARGETS if item["id"] == target_id), None)
+    if target is None and not url:
+        raise ValueError(f"未知网络测试目标: {target_id}")
+    target = dict(target or {"id": target_id, "label": target_id, "stage": stage or "downloader", "url": url})
+    target_stage = stage or target["stage"]
+    if target_stage not in _NETWORK_STAGES:
+        raise ValueError(f"未知网络阶段: {target_stage}")
+    llm_stages = {"translate", "split", "optimize", "scene_identify", "video_info_translate"}
+    if target_id in {item["id"] for item in _NETWORK_TARGETS}:
+        allowed_stages = llm_stages if target_id == "translate" else {target["stage"]}
+        if target_stage not in allowed_stages:
+            raise ValueError("测试目标与业务阶段不匹配")
+    target_url = url or target["url"]
+    if url and target_id in {item["id"] for item in _NETWORK_TARGETS}:
+        raise ValueError("内置目标不能覆写 URL，请使用自定义 target_id")
+    headers: Dict[str, str] = {}
+    if target_id == "translate":
+        base_url = _get_target_secret(target_stage, "base_url").rstrip("/")
+        if not url:
+            if not base_url:
+                raise ValueError("还没有填写翻译服务的接口地址（base_url）")
+            target_url = f"{base_url}/models"
+        api_key = _get_target_secret(target_stage, "api_key")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+    # Match the downloader/playlist runtime: an ordered candidate list is the
+    # actual route when configured, while a stage override/global proxy remains
+    # the single fallback for older configs.  Keep every attempt so the Web UI
+    # can distinguish a bad first exit from a bad destination.
+    proxy = config.get_stage_proxy(target_stage)
+    direct_override = bool(
+        getattr(getattr(config, "proxy", None), "is_direct_override", lambda _stage: False)(target_stage)
+    )
+    if direct_override:
+        proxy_candidates = []
+    elif target_stage == "downloader":
+        proxy_candidates = list(config.get_stage_proxy_candidates(target_stage))
+    else:
+        proxy_candidates = []
+    if proxy and proxy not in proxy_candidates:
+        proxy_candidates.insert(0, proxy)
+
+    client_route = (
+        config.get_stage_proxy_for_client(target_stage)
+        if hasattr(config, "get_stage_proxy_for_client")
+        else (DIRECT_PROXY_SENTINEL if direct_override else proxy)
+    )
+    inherit_env = not proxy_candidates and client_route is None
+
+    proxy_attempts: List[Dict[str, Any]] = []
+    if proxy_candidates:
+        effective = None
+        effective_proxy = proxy_candidates[0]
+        for candidate in proxy_candidates:
+            attempt = _network_request(target_url, candidate, headers)
+            proxy_attempts.append({
+                "proxy": _redact_proxy(candidate),
+                **attempt,
+            })
+            effective = attempt
+            effective_proxy = candidate
+            if attempt["ok"]:
+                break
+    else:
+        effective = _network_request(target_url, None, headers, inherit_env=inherit_env)
+        effective_proxy = None
+
+    direct_fallback = None
+    if proxy_candidates and not effective["ok"]:
+        direct_fallback = _network_request(target_url, None, headers)
+    return {
+        "target_id": target["id"],
+        "label": target["label"],
+        "stage": target_stage,
+        "url": _redact_url(target_url),
+        "proxy": _redact_proxy(effective_proxy),
+        "proxy_candidates": [_redact_proxy(candidate) for candidate in proxy_candidates],
+        "proxy_attempts": proxy_attempts,
+        "route": (
+            "proxy"
+            if proxy_candidates
+            else "environment"
+            if inherit_env
+            else "direct"
+        ),
+        "ok": effective["ok"],
+        "effective": effective,
+        "direct_fallback": direct_fallback,
+        "diagnosis": (
+            "代理路由失败，但直连可用：应修正该阶段代理"
+            if direct_fallback and direct_fallback["ok"]
+            else "代理与直连均可达，但目标均返回拒绝或错误状态"
+            if direct_fallback and direct_fallback.get("reachable")
+            else "代理和直连均失败"
+            if direct_fallback and not direct_fallback["ok"]
+            else "请求路由可用"
+            if effective["ok"]
+            else "网络可达，但目标返回拒绝或错误状态"
+            if effective.get("reachable")
+            else "直连路由失败"
+        ),
+    }
+
+
+def run_network_connectivity_test(target_id: str, url: str = "", stage: str = "") -> Dict[str, Any]:
+    """测试单个网络目标，结果区分有效路由与直连回退。"""
+    try:
+        return _network_target(target_id, url=url, stage=stage)
+    except Exception as exc:
+        return {"target_id": target_id, "ok": False, "error": {"type": type(exc).__name__, "message": str(exc)}}
+
+
+def run_all_network_connectivity_tests() -> Dict[str, Any]:
+    results = [run_network_connectivity_test(item["id"]) for item in _NETWORK_TARGETS]
+    return {
+        "results": results,
+        "summary": {
+            "total": len(results),
+            "success": sum(1 for item in results if item.get("ok")),
+            "failed": sum(1 for item in results if not item.get("ok")),
+            "proxy_fallbacks": sum(1 for item in results if (item.get("direct_fallback") or {}).get("ok")),
+        },
+    }
+
+
+def list_network_targets() -> Dict[str, Any]:
+    return {"targets": [dict(item) for item in _NETWORK_TARGETS]}
+
+
+def _local_network_proxy_urls() -> List[str]:
+    """仅发现已知 Clash 端口是否监听；不改变节点，也不发送代理流量。"""
+    urls = []
+    for port in [*range(26900, 26910), 26940, 26962]:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.05):
+                urls.append(f"http://127.0.0.1:{port}")
+        except OSError:
+            continue
+    return urls
+
+
+def _network_proxy_choices(config: Config) -> Dict[str, str]:
+    """Opaque IDs keep authenticated proxy URLs on the server."""
+    urls = [config.proxy.http_proxy, *config.proxy.overrides.values()]
+    urls.extend(url for candidates in config.proxy.candidates.values() for url in candidates)
+    configured_local_ports = {
+        urlparse(url).port for url in urls
+        if urlparse(url).hostname in {"localhost", "127.0.0.1", "::1"}
+    }
+    urls.extend(url for url in _local_network_proxy_urls() if urlparse(url).port not in configured_local_ports)
+    return {
+        "proxy-" + hashlib.sha256(url.encode()).hexdigest()[:20]: url
+        for url in urls
+        if url and urlparse(url).netloc
+    }
+
+
+def list_network_routes() -> Dict[str, Any]:
+    """返回阶段的已保存路由和可选出口，不向浏览器返回代理凭据。"""
+    config = get_web_config()
+    choices = _network_proxy_choices(config)
+    choice_ids = {url: choice_id for choice_id, url in choices.items()}
+    stages = []
+    for stage, label in _NETWORK_STAGE_LABELS.items():
+        override = config.proxy.overrides.get(stage, "")
+        candidates = config.get_stage_proxy_candidates(stage) if stage == "downloader" else []
+        proxy = config.get_stage_proxy(stage)
+        if proxy and proxy not in candidates:
+            candidates.insert(0, proxy)
+        client_route = config.get_stage_proxy_for_client(stage)
+        route_id = "inherit"
+        if config.proxy.is_direct_override(stage):
+            route_id = "direct"
+        elif override:
+            route_id = choice_ids[override]
+        elif stage == "downloader" and candidates and config.proxy.candidates.get(stage):
+            route_id = choice_ids[candidates[0]]
+        stages.append({
+            "stage": stage,
+            "label": label,
+            "route_id": route_id,
+            "effective_route": "proxy" if candidates else "direct" if client_route == DIRECT_PROXY_SENTINEL else "environment",
+            "proxy_candidates": [_redact_proxy(url) for url in candidates],
+        })
+    return {
+        "stages": stages,
+        "options": [
+            {"id": "inherit", "label": "继承上级 / 全局"},
+            {"id": "direct", "label": "直连（不使用代理）"},
+            *[{"id": choice_id, "label": _redact_proxy(url)} for choice_id, url in choices.items()],
+        ],
+    }
+
+
+def save_network_route(stage: str, route_id: str) -> Dict[str, Any]:
+    """保存主出口，保留已有备用；继承清除本阶段覆盖和备用。"""
+    if stage not in _NETWORK_STAGES:
+        raise ValueError("未知网络阶段")
+    config = get_web_config()
+    if route_id == "inherit":
+        updates = {f"proxy.{stage}": "", f"proxy.candidates.{stage}": []}
+    elif route_id == "direct":
+        updates = {f"proxy.{stage}": "direct"}
+    else:
+        choices = _network_proxy_choices(config)
+        if route_id not in choices:
+            raise ValueError("出口已不可用，请刷新网络配置后重新选择")
+        proxy = choices[route_id]
+        updates = {f"proxy.{stage}": proxy}
+        candidates = config.proxy.candidates.get(stage, [])
+        if candidates:
+            updates[f"proxy.candidates.{stage}"] = [proxy, *[url for url in candidates if url != proxy]]
+    result = save_main_config_form_data(updates)
+    result.pop("applied_updates", None)
+    result["routes"] = list_network_routes()
+    return result
+
+
 def _get_target_secret(target_id: str, secret_name: str) -> str:
     config = get_web_config()
     if target_id == "global":
@@ -717,8 +1079,8 @@ def _make_translator_for_preview(config: Config) -> LLMTranslator:
         optimize_model=optimize_cfg["model"],
         optimize_api_key=optimize_cfg["api_key"],
         optimize_base_url=optimize_cfg["base_url"],
-        proxy=config.get_stage_proxy("translate") or "",
-        optimize_proxy=config.get_stage_proxy("optimize") or "",
+            proxy=config.get_stage_proxy_for_client("translate") or "",
+            optimize_proxy=config.get_stage_proxy_for_client("optimize") or "",
         enable_fallback=config.translator.llm.enable_fallback,
     )
 
@@ -727,6 +1089,7 @@ def _sanitize_request(request: Dict[str, Any]) -> Dict[str, Any]:
     safe_request = copy.deepcopy(request)
     safe_request["api_key_masked"] = _mask_secret(safe_request.get("api_key", ""))
     safe_request["api_key"] = "***" if safe_request.get("api_key") else ""
+    safe_request["proxy"] = _redact_proxy(safe_request.get("proxy"))
     return safe_request
 
 
@@ -754,7 +1117,7 @@ def build_prompt_preview(stage: str, overrides: Optional[Dict[str, Any]] = None)
             mode=config.asr.split.mode,
             api_key=split_creds["api_key"],
             base_url=split_creds["base_url"],
-            proxy=config.get_stage_proxy("split") or "",
+            proxy=config.get_stage_proxy_for_client("split") or "",
         )
     elif stage == "translate":
         default = _DEFAULT_PREVIEW_INPUTS["translate"]
@@ -789,7 +1152,7 @@ def build_prompt_preview(stage: str, overrides: Optional[Dict[str, Any]] = None)
             model=config.downloader.scene_identify.model or config.llm.model,
             api_key=config.downloader.scene_identify.api_key or config.llm.api_key,
             base_url=config.downloader.scene_identify.base_url or config.llm.base_url,
-            proxy=config.get_stage_proxy("scene_identify") or "",
+            proxy=config.get_stage_proxy_for_client("scene_identify") or "",
         )
         request = identifier.build_detect_scene_llm_request(
             title=effective_input["title"],
@@ -808,7 +1171,7 @@ def build_prompt_preview(stage: str, overrides: Optional[Dict[str, Any]] = None)
             model=config.downloader.video_info_translate.model or config.llm.model,
             api_key=config.downloader.video_info_translate.api_key or config.llm.api_key,
             base_url=config.downloader.video_info_translate.base_url or config.llm.base_url,
-            proxy=config.get_stage_proxy("video_info_translate") or "",
+            proxy=config.get_stage_proxy_for_client("video_info_translate") or "",
         )
         request = translator.build_translate_llm_request(
             title=effective_input["title"],

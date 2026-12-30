@@ -4,16 +4,18 @@
 任务通过子进程执行 CLI 命令，与 Web UI 完全解耦
 """
 import asyncio
+import json
 import re
+import time
 from typing import Optional, List
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from vat.models import expand_stage_group
-from vat.web.jobs import JobManager, JobStatus
-from vat.web.deps import get_web_config, get_web_config_path
+from vat.models import expand_stage_group, TaskStatus, TaskStep
+from vat.web.jobs import JobConflictError, JobManager, JobStatus
+from vat.web.deps import get_db, get_web_config, get_web_config_path
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -169,46 +171,24 @@ async def execute_task(
             + (f" ...等 {len(conflict_vids)} 个" if len(conflict_vids) > 5 else "")
         )
     
-    # 如果强制重新处理，重置后续阶段的任务状态
-    if request.force and steps:
-        from vat.web.deps import get_db as _get_db
-        from vat.models import TaskStep
-        
-        db = _get_db()
-        
-        # 找到执行步骤中最早的那个，重置它之后的所有阶段
-        first_step = None
-        for step_name in steps:
-            try:
-                step = TaskStep(step_name)
-                if first_step is None:
-                    first_step = step
-                else:
-                    # 比较阶段顺序
-                    from vat.models import DEFAULT_STAGE_SEQUENCE
-                    if DEFAULT_STAGE_SEQUENCE.index(step) < DEFAULT_STAGE_SEQUENCE.index(first_step):
-                        first_step = step
-            except ValueError:
-                pass
-        
-        if first_step:
-            for video_id in request.video_ids:
-                db.invalidate_downstream_tasks(video_id, first_step)
-    
-    # 提交任务（启动子进程）
-    job_id = job_manager.submit_process_job(
-        video_ids=request.video_ids,
-        steps=steps,
-        gpu_device=request.gpu_device,
-        force=request.force,
-        concurrency=request.concurrency,
-        playlist_id=request.playlist_id,
-        upload_cron=request.upload_cron,
-        upload_batch_size=request.upload_batch_size,
-        upload_mode=request.upload_mode,
-        fail_fast=request.fail_fast,
-        delay_start=request.delay_start,
-    )
+    # CLI owns force invalidation. Mutating task rows before the atomic Job
+    # reservation could invalidate a concurrent Watch/CLI owner's work.
+    try:
+        job_id = job_manager.submit_process_job(
+            video_ids=request.video_ids,
+            steps=steps,
+            gpu_device=request.gpu_device,
+            force=request.force,
+            concurrency=request.concurrency,
+            playlist_id=request.playlist_id,
+            upload_cron=request.upload_cron,
+            upload_batch_size=request.upload_batch_size,
+            upload_mode=request.upload_mode,
+            fail_fast=request.fail_fast,
+            delay_start=request.delay_start,
+        )
+    except JobConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
     
     # 生成等价 CLI 命令（可选）
     cli_command = None
@@ -281,7 +261,8 @@ async def list_tasks(
 @router.get("/{task_id}")
 async def get_task(
     task_id: str,
-    job_manager: JobManager = Depends(get_job_manager)
+    job_manager: JobManager = Depends(get_job_manager),
+    db=Depends(get_db),
 ):
     """获取任务详情"""
     # 先更新任务状态
@@ -291,7 +272,52 @@ async def get_task(
     if not job:
         raise HTTPException(404, "Task not found")
     
-    return job.to_dict()
+    payload = job.to_dict()
+    payload["download_activity"] = None
+    if job.status == JobStatus.RUNNING and job.task_type == 'process':
+        for video_id in job.video_ids:
+            running = next((task for task in db.get_tasks(video_id)
+                            if task.status == TaskStatus.RUNNING), None)
+            if running is None:
+                continue
+            payload["current_step"] = running.step.value
+            payload["current_video"] = video_id
+            if running.step == TaskStep.DOWNLOAD:
+                video = db.get_video(video_id)
+                if video and video.output_dir:
+                    payload["download_activity"] = _live_download_activity(Path(video.output_dir), video_id)
+            break
+    return payload
+
+
+def _live_download_activity(output_dir: Path, video_id: str):
+    """Read transport counters only; a growing partial is not verified media."""
+    streams = []
+    for attempt_dir in output_dir.glob(f".{video_id}.live-*"):
+        for path in attempt_dir.glob("*.part"):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            counters = {}
+            try:
+                with path.with_suffix(".ytdl").open(encoding="utf-8") as handle:
+                    counters = json.load(handle).get("downloader", {})
+            except (OSError, ValueError):
+                pass  # yt-dlp updates its sidecar non-atomically.
+            streams.append({
+                "filename": path.name, "bytes": stat.st_size, "updated_at": stat.st_mtime,
+                "fragment": (counters.get("current_fragment") or {}).get("index"),
+                "fragment_count": counters.get("fragment_count"),
+            })
+    if not streams:
+        return None
+    updated_at = max(stream["updated_at"] for stream in streams)
+    return {
+        "state": "receiving" if time.time() - updated_at <= 120 else "retrying",
+        "bytes": sum(stream["bytes"] for stream in streams),
+        "updated_at": updated_at, "streams": streams,
+    }
 
 
 @router.post("/{task_id}/cancel")
@@ -342,19 +368,22 @@ async def retry_task(
     
     task_params = job.task_params or {}
     if job.task_type == 'process':
-        new_job_id = job_manager.submit_process_job(
-            video_ids=job.video_ids,
-            steps=job.steps,
-            gpu_device=job.gpu_device,
-            force=job.force,
-            concurrency=job.concurrency,
-            playlist_id=task_params.get('playlist_id'),
-            upload_cron=job.upload_cron,
-            upload_batch_size=task_params.get('upload_batch_size', 1),
-            upload_mode=task_params.get('upload_mode', 'cron'),
-            fail_fast=job.fail_fast,
-            delay_start=task_params.get('delay_start', 0),
-        )
+        try:
+            new_job_id = job_manager.submit_process_job(
+                video_ids=job.video_ids,
+                steps=job.steps,
+                gpu_device=job.gpu_device,
+                force=job.force,
+                concurrency=job.concurrency,
+                playlist_id=task_params.get('playlist_id'),
+                upload_cron=job.upload_cron,
+                upload_batch_size=task_params.get('upload_batch_size', 1),
+                upload_mode=task_params.get('upload_mode', 'cron'),
+                fail_fast=job.fail_fast,
+                delay_start=task_params.get('delay_start', 0),
+            )
+        except JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
     else:
         new_job_id = job_manager.submit_tools_job(
             task_type=job.task_type,

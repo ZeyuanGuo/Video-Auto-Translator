@@ -30,6 +30,8 @@ def build_bilibili_uploader(
             1,
         ),
     }
+    if hasattr(config, "get_stage_proxy_for_client"):
+        kwargs["proxy"] = config.get_stage_proxy_for_client("uploader")
     if with_upload_params:
         kwargs["line"] = bilibili_config.line
         kwargs["threads"] = bilibili_config.threads
@@ -37,12 +39,22 @@ def build_bilibili_uploader(
 
 
 def resolve_video_file(video, config) -> Optional[Path]:
-    """从视频记录解析本地视频文件路径。"""
+    """从视频记录解析本地视频文件路径。
+
+    Prefer the container configured for the current embed stage so remote
+    reconciliation/replace operations cannot accidentally pick a stale
+    ``final.mp4`` after a format change.
+    """
+    configured_ext = str(
+        getattr(getattr(config, "embedder", None), "output_container", "mp4")
+        or "mp4"
+    ).lstrip(".")
+    extensions = [configured_ext] + [ext for ext in ("mp4", "mkv", "webm") if ext != configured_ext]
     candidates = []
     if getattr(video, "output_dir", None):
-        candidates.append(Path(video.output_dir) / "final.mp4")
+        candidates.extend(Path(video.output_dir) / f"final.{ext}" for ext in extensions)
     vid_dir = Path(config.storage.output_dir) / video.id
-    candidates.append(vid_dir / "final.mp4")
+    candidates.extend(vid_dir / f"final.{ext}" for ext in extensions)
     candidates.append(vid_dir / f"{video.id}.mp4")
 
     for candidate in candidates:
@@ -87,7 +99,14 @@ def find_local_video_for_aid(aid: int, config, db, uploader) -> Optional[Path]:
 
     if yt_video_id:
         vid_dir = Path(config.storage.output_dir) / yt_video_id
-        for name in ["final.mp4", f"{yt_video_id}.mp4"]:
+        configured_ext = str(
+            getattr(getattr(config, "embedder", None), "output_container", "mp4")
+            or "mp4"
+        ).lstrip(".")
+        names = [f"final.{configured_ext}"] + [
+            f"final.{ext}" for ext in ("mp4", "mkv", "webm") if ext != configured_ext
+        ] + [f"{yt_video_id}.mp4"]
+        for name in names:
             candidate = vid_dir / name
             if candidate.exists():
                 return candidate

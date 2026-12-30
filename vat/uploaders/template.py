@@ -178,7 +178,14 @@ def build_upload_context(
         
         # 翻译后的标题/简介（不静默回退到原始标题——未翻译的日文标题发到B站不可接受）
         'translated_title': translated.get('title_translated', '') or translated.get('title_optimized', ''),
-        'translated_desc': translated.get('description_translated', '') or translated.get('description_optimized', ''),
+        # VideoInfoTranslator intentionally allows an empty full translation
+        # for link-heavy descriptions; its concise summary is still a valid
+        # non-empty upload description and prevents a false upload failure.
+        'translated_desc': (
+            translated.get('description_translated', '')
+            or translated.get('description_optimized', '')
+            or translated.get('description_summary', '')
+        ),
         'tldr': translated.get('description_summary', '') or translated.get('tldr', ''),
         
         # 视频信息
@@ -284,3 +291,40 @@ def render_upload_metadata(
         'description': rendered_desc,
         'context': context,  # 返回上下文供调试
     }
+
+
+def validate_upload_metadata(
+    rendered: Dict[str, Any],
+    templates: Dict[str, Any],
+    video_id: str = "",
+) -> None:
+    """Reject unresolved placeholders and required empty translated fields.
+
+    Rendering intentionally keeps unknown variables visible for WebUI preview.
+    A real upload/update path must reject those values before they reach a
+    remote platform.
+    """
+    context = rendered.get("context") or {}
+    title_template = templates.get("title", "${translated_title}") or ""
+    desc_template = templates.get("description", "${translated_desc}") or ""
+    required = []
+    if "${translated_title}" in title_template and not str(context.get("translated_title") or "").strip():
+        required.append("translated_title")
+    if "${translated_desc}" in desc_template and not str(context.get("translated_desc") or "").strip():
+        required.append("translated_desc")
+    if required:
+        target = f"视频 {video_id} " if video_id else ""
+        labels = {
+            "translated_title": "视频信息翻译标题",
+            "translated_desc": "视频信息翻译简介",
+        }
+        readable = ", ".join(labels.get(name, name) for name in required)
+        raise ValueError(f"{target}缺少{readable}，上传模板要求字段: {', '.join(required)}")
+
+    unresolved = []
+    for field in ("title", "description"):
+        unresolved.extend(TemplateRenderer.VARIABLE_PATTERN.findall(str(rendered.get(field) or "")))
+    if unresolved:
+        target = f"视频 {video_id} " if video_id else ""
+        names = ", ".join(sorted(set(unresolved)))
+        raise ValueError(f"{target}上传元数据存在未解析模板变量: {names}")

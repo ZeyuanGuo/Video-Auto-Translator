@@ -22,7 +22,7 @@ from .model_source import (
     format_whisper_model_load_error,
 )
 from vat.media import extract_audio_ffmpeg
-from vat.utils.gpu import resolve_gpu_device, is_cuda_available
+from vat.utils.gpu import resolve_gpu_device, get_cuda_device_index
 from vat.utils.logger import setup_logger
 
 logger = setup_logger("whisper_asr")
@@ -175,18 +175,8 @@ class WhisperASR:
         注意：
             此方法只解析设备并存储 gpu_id，不设置 CUDA_VISIBLE_DEVICES 环境变量。
             模型加载时通过 device_index 参数指定目标 GPU，避免环境变量污染。
-            如果 CUDA_VISIBLE_DEVICES 已被外部设置（如 scheduler 子进程），
-            表示当前进程已被限制到特定 GPU，直接使用 cuda 设备即可。
+            CUDA_VISIBLE_DEVICES 是选卡的边界，不覆盖显式设备请求。
         """
-        # 检查是否已有外部设置的 CUDA_VISIBLE_DEVICES（如 scheduler 子进程）
-        # 此时当前进程只能看到被限定的 GPU，device_index 应为 0
-        external_cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if external_cuda_devices is not None and external_cuda_devices != "":
-            self.device = "cuda"
-            self.gpu_id = None  # 由 CUDA_VISIBLE_DEVICES 控制，device_index=0
-            logger.info(f"ASR 将使用外部指定的 GPU (CUDA_VISIBLE_DEVICES={external_cuda_devices})")
-            return
-        
         # 兼容旧格式 "cuda" -> "auto"
         if device == "cuda":
             device = "auto"
@@ -247,8 +237,12 @@ class WhisperASR:
 
     def _load_faster_whisper_model(self):
         """加载faster-whisper模型（原有逻辑）"""
-        # 生成缓存键（包含 gpu_id，因为不同 GPU 上的模型实例不能共享）
-        device_index = self.gpu_id if self.gpu_id is not None else 0
+        # nvidia-smi physical indices can differ from CUDA's logical order,
+        # especially when a failed card is omitted by the CUDA driver.
+        device_index = (
+            get_cuda_device_index(self.gpu_id)
+            if self.device == "cuda" and self.gpu_id is not None else 0
+        )
         cache_key = (self.model_name, self.device, device_index, self.compute_type, self.download_root)
         
         # 先检查缓存
@@ -300,10 +294,9 @@ class WhisperASR:
                     model_kwargs["download_root"] = self.download_root
                 
                 # 通过 device_index 指定目标 GPU，不依赖 CUDA_VISIBLE_DEVICES
-                # 当 CUDA_VISIBLE_DEVICES 已由外部设置时（如 scheduler 子进程），
-                # gpu_id 为 None，device_index 默认为 0（即可见设备中的第一个）
+                # CUDA visibility restrictions are included in the UUID mapping.
                 if self.device == "cuda":
-                    model_kwargs["device_index"] = self.gpu_id if self.gpu_id is not None else 0
+                    model_kwargs["device_index"] = device_index
                 
                 # 加载模型
                 try:
@@ -602,8 +595,11 @@ class WhisperASR:
                 check=True
             )
             return float(result.stdout.strip())
-        except:
-            return 0.0
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logger.error(f"无法通过 ffprobe 获取音频时长: {audio_path}: {exc}")
+            raise RuntimeError(
+                f"无法读取音频时长，拒绝以未知时长进入 ASR: {audio_path}"
+            ) from exc
     
     def _asr_with_chunking(
         self,
@@ -627,7 +623,7 @@ class WhisperASR:
         
         # 检测多 GPU 环境
         from .chunked_asr import _get_available_gpu_count
-        gpu_count = _get_available_gpu_count()
+        gpu_count = _get_available_gpu_count() if self.device == 'cuda' else 0
         use_multi_gpu = gpu_count > 1
         
         # 决定是否使用 ChunkedASR（worker 进程模式）：

@@ -6,6 +6,7 @@ B站上传器实现
 import json
 import os
 import re
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,28 +14,53 @@ from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
 
 from .base import BaseUploader
+from vat.config import DIRECT_PROXY_SENTINEL
 from vat.utils.logger import setup_logger
 from vat.utils.resource_lock import resource_lock
 
 logger = setup_logger("uploader.bilibili")
 
-_HTTP_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_HTTP_PROXY_ENV_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+_NO_PROXY_ENV_VARS = ("NO_PROXY", "no_proxy")
+_proxy_env_lock = threading.RLock()
 
 
 @contextmanager
-def _without_http_proxy_env():
-    """临时关闭全局 HTTP(S) 代理，用于 B 站上传/创作中心直连。"""
-    old_values = {name: os.environ.get(name) for name in _HTTP_PROXY_ENV_VARS}
-    for name in _HTTP_PROXY_ENV_VARS:
-        os.environ.pop(name, None)
-    try:
-        yield
-    finally:
-        for name, value in old_values.items():
-            if value is None:
-                os.environ.pop(name, None)
+def _without_http_proxy_env(proxy: Optional[str] = None):
+    """为 biliup 临时设置明确的代理策略。
+
+    biliup 通过环境变量创建自己的 HTTP 客户端，单纯给 requests
+    session 设置 proxies 不会覆盖它。``proxy=None`` 保留宿主环境，
+    DIRECT_PROXY_SENTINEL 明确直连；指定代理时覆盖代理并清除绕过规则。
+    退出时恢复所有环境变量。
+    """
+    # biliup reads process-global env vars internally. Keep the entire
+    # env-sensitive operation serialized within this process; otherwise two
+    # concurrent uploads can silently use each other's proxy route.
+    with _proxy_env_lock:
+        if proxy is None:
+            yield
+            return
+        env_vars = _HTTP_PROXY_ENV_VARS + _NO_PROXY_ENV_VARS
+        old_values = {name: os.environ.get(name) for name in env_vars}
+        for name in _HTTP_PROXY_ENV_VARS:
+            if proxy != DIRECT_PROXY_SENTINEL:
+                os.environ[name] = proxy
             else:
-                os.environ[name] = value
+                os.environ.pop(name, None)
+        for name in _NO_PROXY_ENV_VARS:
+            os.environ.pop(name, None)
+        try:
+            yield
+        finally:
+            for name, value in old_values.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 BiliBili = None
 Data = None
@@ -94,6 +120,7 @@ class BilibiliUploader(BaseUploader):
         lock_db_path: str = "",
         upload_interval: int = 0,
         max_concurrent_uploads: int = 1,
+        proxy: Optional[str] = None,
     ):
         """
         初始化B站上传器
@@ -102,6 +129,7 @@ class BilibiliUploader(BaseUploader):
             cookies_file: cookies JSON文件路径
             line: 上传线路 (AUTO/bda2/qn/ws)
             threads: 上传线程数
+            proxy: 上传阶段代理；None 继承环境，DIRECT_PROXY_SENTINEL 强制直连
         """
         if not BILIUP_AVAILABLE:
             raise ImportError("biliup 未安装，请运行: pip install biliup")
@@ -112,6 +140,7 @@ class BilibiliUploader(BaseUploader):
         self.lock_db_path = str(Path(lock_db_path).expanduser()) if lock_db_path else ""
         self.upload_interval = int(upload_interval or 0)
         self.max_concurrent_uploads = int(max_concurrent_uploads)
+        self.proxy = (proxy or "").strip() or None
         if self.max_concurrent_uploads < 1:
             raise ValueError(
                 f"max_concurrent_uploads 必须 >= 1，得到 {self.max_concurrent_uploads}"
@@ -135,7 +164,9 @@ class BilibiliUploader(BaseUploader):
             db_path=self.lock_db_path,
             resource_type='bilibili_upload',
             cooldown_seconds=self.upload_interval,
-            timeout_seconds=1800,
+            # Long media uploads share this lane with Watch; queue without
+            # failing a ready video while another upload is still healthy.
+            timeout_seconds=6 * 3600,
             lock_ttl_seconds=7200,
             max_concurrent=self.max_concurrent_uploads,
         )
@@ -242,7 +273,7 @@ class BilibiliUploader(BaseUploader):
             if dynamic:
                 data.dynamic = dynamic
             
-            with self._upload_lock("upload"):
+            with self._upload_lock("upload"), _without_http_proxy_env(getattr(self, "proxy", None)):
                 with BiliBili(data) as bili:
                     # 登录（biliup 要求原始 JSON 结构，含 cookie_info/token_info）
                     bili.login_by_cookies(self._raw_cookie_data)
@@ -266,6 +297,10 @@ class BilibiliUploader(BaseUploader):
                     for attempt in range(max_retries + 1):
                         try:
                             video_part = bili.upload_file(str(video_path), lines=self.line, tasks=self.threads)
+                            if not isinstance(video_part, dict) or not video_part.get("filename"):
+                                raise RuntimeError(
+                                    "biliup 上传未返回有效的视频分P信息"
+                                )
                             break
                         except KeyError as ke:
                             if attempt < max_retries:
@@ -288,6 +323,13 @@ class BilibiliUploader(BaseUploader):
                         resp_data = ret.get('data', {})
                         bvid = resp_data.get('bvid', '')
                         aid = resp_data.get('aid', 0)
+                        if not bvid:
+                            error_msg = (
+                                "B站提交接口返回成功码但缺少 bvid，"
+                                f"响应字段: {list(resp_data) if isinstance(resp_data, dict) else type(resp_data).__name__}"
+                            )
+                            logger.error(error_msg)
+                            return UploadResult(success=False, error=error_msg)
                         logger.info(f"上传成功: {title}, BV号: {bvid}, AV号: {aid}")
                         return UploadResult(success=True, bvid=bvid, aid=aid)
 
@@ -405,9 +447,10 @@ class BilibiliUploader(BaseUploader):
         self._load_cookie()
         
         session = requests.Session()
-        # B 站创作中心接口在当前部署环境下经全局 HTTP(S)_PROXY 会出现
-        # SSLEOFError；BilibiliUploader 没有单独的代理配置，认证接口默认直连。
-        session.trust_env = False
+        proxy = getattr(self, "proxy", None)
+        session.trust_env = proxy is None
+        if proxy and proxy != DIRECT_PROXY_SENTINEL:
+            session.proxies.update({"http": proxy, "https": proxy})
         # 设置 cookies 到正确的域名
         for name, value in self.cookie_data.items():
             session.cookies.set(name, value, domain='.bilibili.com')
@@ -1566,7 +1609,7 @@ class BilibiliUploader(BaseUploader):
             video_part.desc = old_video.get('desc', '')
 
             with self._upload_lock("_upload_replacement_file"):
-                with _without_http_proxy_env():
+                with _without_http_proxy_env(getattr(self, "proxy", None)):
                     with BiliBili(video_part) as bili:
                         bili.login_by_cookies(self._raw_cookie_data)
 
@@ -2121,4 +2164,5 @@ def create_bilibili_uploader(config: Any) -> BilibiliUploader:
         lock_db_path=config.storage.database_path,
         upload_interval=config.uploader.bilibili.upload_interval,
         max_concurrent_uploads=config.concurrency.max_concurrent_uploads,
+        proxy=config.get_stage_proxy_for_client("uploader") if hasattr(config, "get_stage_proxy_for_client") else None,
     )

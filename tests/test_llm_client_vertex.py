@@ -1,11 +1,123 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import pytest
 from unittest.mock import MagicMock
+import openai
+import httpx
+from tenacity import stop_after_attempt, wait_none
 
-from vat.llm.client import _get_vertex_access_token, call_llm
+from vat.llm.client import (
+    _get_vertex_access_token,
+    call_llm,
+    get_or_create_client,
+    prewarm_vertex_access_token,
+    reset_llm_runtime_state,
+)
 
 
 class TestVertexNativeClient:
+    @pytest.mark.parametrize("status_code", [503, 524])
+    def test_transient_gateway_failure_retries_real_llm_call(self, monkeypatch, status_code):
+        error = openai.InternalServerError(
+            "upstream timeout", response=httpx.Response(
+                status_code, request=httpx.Request("POST", "https://example.com/v1/chat/completions")
+            ), body={},
+        )
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = [error, response]
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+        uncached = call_llm.__wrapped__.retry_with(wait=wait_none(), stop=stop_after_attempt(2))
+
+        result = uncached(messages=[{"role": "user", "content": "Hello"}],
+                          model="gpt-6.1-sol", base_url="https://example.com/v1")
+
+        assert result is response
+        assert fake_client.chat.completions.create.call_count == 2
+
+    def test_gateway_timeout_retries_once_without_xhigh(self, monkeypatch):
+        error = openai.InternalServerError(
+            "gateway timeout", response=httpx.Response(
+                524,
+                request=httpx.Request("POST", "https://example.com/v1/chat/completions"),
+            ), body={},
+        )
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = [error, response]
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+
+        result = call_llm.__wrapped__(
+            messages=[{"role": "user", "content": "long split input"}],
+            model="gpt-6.1-sol",
+            base_url="https://example.com/v1",
+        )
+
+        assert result is response
+        assert fake_client.chat.completions.create.call_count == 2
+        assert fake_client.chat.completions.create.call_args_list[0].kwargs["reasoning_effort"] == "xhigh"
+        assert "reasoning_effort" not in fake_client.chat.completions.create.call_args_list[1].kwargs
+
+    @pytest.mark.parametrize("status_code, error_class", [
+        (400, openai.BadRequestError), (401, openai.AuthenticationError),
+    ])
+    def test_permanent_gateway_failure_is_not_retried(self, monkeypatch, status_code, error_class):
+        error = error_class(
+            "invalid request or credentials", response=httpx.Response(
+                status_code, request=httpx.Request("POST", "https://example.com/v1/chat/completions")
+            ), body={},
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = error
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+        uncached = call_llm.__wrapped__.retry_with(wait=wait_none(), stop=stop_after_attempt(2))
+
+        with pytest.raises(error_class):
+            uncached(messages=[{"role": "user", "content": "Hello"}],
+                     model="gpt-6.1-sol", base_url="https://example.com/v1")
+
+        assert fake_client.chat.completions.create.call_count == 1
+
+    def test_direct_vertex_prewarm_disables_environment_proxy(self, monkeypatch):
+        monkeypatch.setenv("VAT_LLM_PROVIDER", "vertex_native")
+        monkeypatch.setenv("VAT_VERTEX_AUTH_MODE", "adc")
+        captured = {}
+
+        def fake_get_vertex_access_token(credentials_path="", proxy=""):
+            captured["proxy"] = proxy
+            return "token"
+
+        monkeypatch.setattr("vat.llm.client._get_vertex_access_token", fake_get_vertex_access_token)
+        prewarm_vertex_access_token(proxy="__VAT_DIRECT__")
+
+        assert captured["proxy"] is None
+
+    def test_explicit_direct_openai_client_disables_environment_proxy(self, monkeypatch):
+        captured = {}
+
+        def fake_httpx_client(**kwargs):
+            captured.update(kwargs)
+            return object()
+
+        monkeypatch.setattr("vat.llm.client.httpx.Client", fake_httpx_client)
+        monkeypatch.setattr(
+            "vat.llm.client.OpenAI",
+            lambda **kwargs: SimpleNamespace(client_kwargs=kwargs),
+        )
+        reset_llm_runtime_state()
+
+        client = get_or_create_client(
+            api_key="stage-key",
+            base_url="https://stage.example/v1",
+            proxy="__VAT_DIRECT__",
+        )
+
+        assert captured["trust_env"] is False
+        assert "proxy" not in captured
+        assert client.client_kwargs["http_client"] is not None
+
     def test_call_llm_vertex_native_adapts_response(self, monkeypatch):
         monkeypatch.setenv("VAT_LLM_PROVIDER", "vertex_native")
         monkeypatch.setenv("VAT_VERTEX_AUTH_MODE", "api_key")
@@ -83,6 +195,48 @@ class TestVertexNativeClient:
 
         assert response.choices[0].message.content == "openai compatible text"
         fake_client.chat.completions.create.assert_called_once()
+
+    def test_openai_compatible_reasoning_models_receive_xhigh(self, monkeypatch):
+        fake_response = MagicMock()
+        fake_response.choices = [MagicMock()]
+        fake_response.choices[0].message.content = "ok"
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.return_value = fake_response
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *args, **kwargs: fake_client)
+
+        call_llm(
+            messages=[{"role": "user", "content": "Hello"}],
+            model="gemini-3.8-flash",
+            api_key="override-key",
+            base_url="https://example.com/v1",
+        )
+
+        assert fake_client.chat.completions.create.call_args.kwargs["reasoning_effort"] == "xhigh"
+
+    def test_reasoning_parameter_rejection_retries_without_optional_field(self, monkeypatch):
+        fake_response = MagicMock()
+        fake_response.choices = [MagicMock()]
+        fake_response.choices[0].message.content = "ok"
+        response = MagicMock(status_code=400)
+        error = openai.BadRequestError(
+            message="unsupported parameter: reasoning_effort",
+            response=response,
+            body={},
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = [error, fake_response]
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *args, **kwargs: fake_client)
+
+        result = call_llm(
+            messages=[{"role": "user", "content": "Hello"}],
+            model="gpt-6.1-sol",
+            api_key="override-key",
+            base_url="https://example.com/v1",
+        )
+
+        assert result.choices[0].message.content == "ok"
+        assert fake_client.chat.completions.create.call_count == 2
+        assert "reasoning_effort" not in fake_client.chat.completions.create.call_args_list[1].kwargs
 
     def test_call_llm_vertex_native_adc_uses_project_scoped_endpoint(self, monkeypatch):
         monkeypatch.setenv("VAT_LLM_PROVIDER", "vertex_native")

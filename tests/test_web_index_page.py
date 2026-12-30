@@ -96,3 +96,26 @@ def test_index_hide_processing_also_hides_videos_queued_in_running_job_task_para
     assert "处理中视频" not in response.text
     assert "待处理队列视频" not in response.text
     assert "普通视频" in response.text
+
+
+def test_video_detail_distinguishes_scheduled_start_from_upload_date(monkeypatch, tmp_path):
+    from vat.database import Database
+    from vat.web import app as web_app_module
+
+    db = Database(str(tmp_path / 'test.db'))
+    db.add_video(Video(
+        id='scheduled', source_type=SourceType.YOUTUBE,
+        source_url='https://youtube.com/watch?v=scheduled', title='Scheduled',
+        metadata={'live_status': 'is_upcoming', 'upload_date': '20261007',
+                  'release_timestamp': datetime(2026, 10, 9, 19).timestamp()},
+    ))
+    monkeypatch.setattr(web_app_module, 'get_db', lambda: db)
+    monkeypatch.setattr(web_app_module, 'get_job_manager', lambda: None)
+    # Do not enter lifespan: this page test must not reconcile production jobs.
+    response = TestClient(web_app_module.app).get('/video/scheduled')
+
+    assert response.status_code == 200
+    assert '未开播' in response.text
+    assert '预约开播:' in response.text
+    assert '2026-10-09 19:00' in response.text
+    assert '20261007' in response.text

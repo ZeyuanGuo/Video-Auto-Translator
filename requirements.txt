@@ -3,13 +3,14 @@
 
 # 核心依赖
 PyYAML>=6.0
+ruamel.yaml>=0.18.0
 click>=8.0.0
 colorlog>=6.7.0
 tqdm>=4.65.0
 tabulate>=0.9.0
 
 # 视频下载
-yt-dlp>=2023.10.0
+yt-dlp>=2026.08.19
 
 # 语音识别
 faster-whisper>=0.10.0

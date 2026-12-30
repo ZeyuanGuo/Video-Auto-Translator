@@ -7,7 +7,8 @@ import traceback
 from copy import deepcopy
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from multiprocessing import Process
+from multiprocessing import get_context
+from queue import Empty
 from typing import List, Optional
 
 from ..config import Config
@@ -16,6 +17,12 @@ from ..utils.logger import setup_logger
 from .executor import VideoProcessor
 
 logger = setup_logger("pipeline.scheduler")
+
+# CUDA visibility must be established in a fresh driver state. Parent-side
+# visibility checks can initialize CUDA, so workers must never inherit it.
+_worker_context = get_context('spawn')
+Process = _worker_context.Process
+Queue = _worker_context.Queue
 
 
 @dataclass
@@ -213,7 +220,7 @@ class MultiGPUScheduler:
         video_ids: List[str],
         steps: Optional[List[str]] = None,
         force: bool = False
-    ) -> None:
+    ) -> BatchRunResult:
         """
         将视频列表分配到多个GPU并行处理
         
@@ -225,37 +232,82 @@ class MultiGPUScheduler:
         assert isinstance(video_ids, list), f"video_ids 必须是列表, 得到 {type(video_ids)}"
         if not video_ids:
             logger.info("没有待处理的视频")
-            return
+            return BatchRunResult(total_videos=0)
         
         assert self.gpu_devices, "没有可用的 GPU 设备"
+        from ..utils.gpu import get_visible_gpu_ids
+        visible_gpu_ids = set(get_visible_gpu_ids())
+        gpu_devices = [gpu_id for gpu_id in self.gpu_devices if gpu_id in visible_gpu_ids]
+        if not gpu_devices:
+            raise RuntimeError(
+                f"配置的 GPU 没有健康可见设备: configured={self.gpu_devices}, "
+                f"visible={sorted(visible_gpu_ids)}"
+            )
+        if gpu_devices != self.gpu_devices:
+            logger.warning("跳过不健康或不可见的调度 GPU: %s", sorted(set(self.gpu_devices) - visible_gpu_ids))
         
         # 按GPU数量分割任务
-        chunks = self._split_tasks(video_ids, len(self.gpu_devices))
+        chunks = self._split_tasks(video_ids, len(gpu_devices))
         
-        logger.info(f"将 {len(video_ids)} 个视频分配到 {len(self.gpu_devices)} 个GPU")
-        for i, (gpu_id, chunk) in enumerate(zip(self.gpu_devices, chunks)):
+        logger.info(f"将 {len(video_ids)} 个视频分配到 {len(gpu_devices)} 个GPU")
+        for i, (gpu_id, chunk) in enumerate(zip(gpu_devices, chunks)):
             logger.info(f"  GPU {gpu_id}: {len(chunk)} 个视频")
         
         # 为每个GPU启动独立进程
         processes = []
-        for gpu_id, video_chunk in zip(self.gpu_devices, chunks):
+        result_queue = Queue()
+        for gpu_id, video_chunk in zip(gpu_devices, chunks):
             if not video_chunk:
                 continue
             
             p = Process(
                 target=self._worker,
-                args=(gpu_id, video_chunk, steps, force)
+                args=(gpu_id, video_chunk, steps, force, result_queue)
             )
             p.start()
             processes.append((gpu_id, p))
         
         # 等待所有进程完成
         logger.info("等待所有GPU完成处理...")
+        for _, process in processes:
+            process.join()
+
+        worker_results = {}
+        for _ in processes:
+            try:
+                result = result_queue.get(timeout=2)
+            except Empty:
+                break
+            worker_results[result["gpu_id"]] = result
+
+        aggregate_failed = []
+        aggregate_total = 0
+        stopped_early = False
+        assignments = dict(zip(gpu_devices, chunks))
         for gpu_id, p in processes:
-            p.join()
-            logger.info(f"GPU {gpu_id} 处理完成")
-        
-        logger.info("所有GPU处理完成")
+            worker_result = worker_results.get(gpu_id)
+            if p.exitcode == 0 and worker_result is not None:
+                aggregate_total += worker_result["total_videos"]
+                aggregate_failed.extend(worker_result["failed_video_ids"])
+                stopped_early = stopped_early or worker_result["stopped_early"]
+            else:
+                aggregate_total += len(assignments[gpu_id])
+                aggregate_failed.extend(assignments[gpu_id])
+                stopped_early = True
+                logger.error(
+                    "GPU %s worker 退出异常或未返回结果，已将其视频标记为失败: exitcode=%s",
+                    gpu_id, p.exitcode,
+                )
+            logger.info(f"GPU {gpu_id} 处理完成 (exitcode={p.exitcode})")
+
+        logger.info(
+            "所有GPU处理完成 (失败=%d)" % len(aggregate_failed)
+        )
+        return BatchRunResult(
+            total_videos=aggregate_total or len(video_ids),
+            failed_video_ids=aggregate_failed,
+            stopped_early=stopped_early,
+        )
     
     def _split_tasks(
         self,
@@ -282,7 +334,8 @@ class MultiGPUScheduler:
         gpu_id: int,
         video_ids: List[str],
         steps: Optional[List[str]],
-        force: bool = False
+        force: bool = False,
+        result_queue=None,
     ):
         """
         单个GPU的工作进程
@@ -293,15 +346,17 @@ class MultiGPUScheduler:
             steps: 要执行的步骤
             force: 是否强制重新处理
         """
-        # 设置GPU环境变量（在子进程中设置）
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
-        
+        # Use a stable UUID mask: a failed physical card can be omitted by
+        # CUDA, so a numeric physical index is not necessarily the child
+        # process's logical ordinal.
         # 子进程中需要重新初始化 logger
         worker_logger = setup_logger(f"pipeline.scheduler.gpu{gpu_id}")
         worker_logger.info(f"[GPU {gpu_id}] 开始处理 {len(video_ids)} 个视频")
 
         try:
-            run_video_batch(
+            from ..utils.gpu import set_cuda_visible_devices
+            set_cuda_visible_devices(gpu_id)
+            result = run_video_batch(
                 config=self.config,
                 video_ids=video_ids,
                 steps=steps,
@@ -314,12 +369,27 @@ class MultiGPUScheduler:
                 db=self.db,
                 processor_cls=VideoProcessor,
             )
+            if result_queue is not None:
+                result_queue.put({
+                    "gpu_id": gpu_id,
+                    "total_videos": result.total_videos,
+                    "failed_video_ids": result.failed_video_ids,
+                    "stopped_early": result.stopped_early,
+                })
         except KeyboardInterrupt:
             worker_logger.warning(f"[GPU {gpu_id}] 用户中止操作")
             raise
         except Exception as e:
             worker_logger.error(f"[GPU {gpu_id}] 批处理异常: {e}")
             worker_logger.debug(traceback.format_exc())
+            if result_queue is not None:
+                result_queue.put({
+                    "gpu_id": gpu_id,
+                    "total_videos": len(video_ids),
+                    "failed_video_ids": list(video_ids),
+                    "stopped_early": True,
+                })
+            raise
 
         worker_logger.info(f"[GPU {gpu_id}] 所有视频处理完成")
 
@@ -344,7 +414,7 @@ class SingleGPUScheduler:
         video_ids: List[str],
         steps: Optional[List[str]] = None,
         force: bool = False
-    ) -> None:
+    ) -> BatchRunResult:
         """
         顺序处理视频列表
         
@@ -356,13 +426,21 @@ class SingleGPUScheduler:
         assert isinstance(video_ids, list), f"video_ids 必须是列表, 得到 {type(video_ids)}"
         if not video_ids:
             logger.info("没有待处理的视频")
-            return
+            return BatchRunResult(total_videos=0)
 
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(self.gpu_id)
+        from ..utils.gpu import set_cuda_visible_devices, get_visible_gpu_ids
+        if 'CUDA_VISIBLE_DEVICES' in os.environ:
+            visible_gpu_ids = get_visible_gpu_ids()
+            if self.gpu_id not in visible_gpu_ids:
+                raise RuntimeError(
+                    f"调度 GPU {self.gpu_id} 不在父进程可见设备中: {visible_gpu_ids}"
+                )
+        else:
+            set_cuda_visible_devices(self.gpu_id)
         logger.info(f"使用 GPU {self.gpu_id} 顺序处理 {len(video_ids)} 个视频")
 
         try:
-            run_video_batch(
+            result = run_video_batch(
                 config=self.config,
                 video_ids=video_ids,
                 steps=steps,
@@ -380,6 +458,7 @@ class SingleGPUScheduler:
             raise
 
         logger.info(f"所有视频处理完成 (共 {len(video_ids)} 个)")
+        return result
 
 
 def schedule_videos(
@@ -388,7 +467,7 @@ def schedule_videos(
     steps: Optional[List[str]] = None,
     use_multi_gpu: bool = True,
     force: bool = False
-) -> None:
+) -> BatchRunResult:
     """
     调度视频处理
     
@@ -405,4 +484,4 @@ def schedule_videos(
         gpu_id = config.concurrency.gpu_devices[0] if config.concurrency.gpu_devices else 0
         scheduler = SingleGPUScheduler(config, gpu_id)
     
-    scheduler.run(video_ids, steps, force=force)
+    return scheduler.run(video_ids, steps, force=force)

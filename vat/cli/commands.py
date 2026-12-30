@@ -141,8 +141,9 @@ def download(ctx, url, playlist, file):
     # 从播放列表获取
     if playlist:
         logger.info(f"获取播放列表: {playlist}")
-        downloader = _get_youtube_downloader_cls()(
+        downloader_kwargs = dict(
             proxy=config.get_stage_proxy("downloader"),
+            proxy_candidates=config.get_stage_proxy_candidates("downloader"),
             video_format=config.downloader.youtube.format,
             cookies_file=config.downloader.youtube.cookies_file,
             remote_components=config.downloader.youtube.remote_components,
@@ -150,6 +151,11 @@ def download(ctx, url, playlist, file):
             download_cooldown=config.downloader.youtube.download_delay,
             max_concurrent_downloads=getattr(config.concurrency, "max_concurrent_downloads", 1),
         )
+        if hasattr(config, "get_stage_proxy_for_client"):
+            downloader_kwargs["trust_env"] = (
+                config.get_stage_proxy_for_client("downloader") != "__VAT_DIRECT__"
+            )
+        downloader = _get_youtube_downloader_cls()(**downloader_kwargs)
         playlist_urls = downloader.get_playlist_urls(playlist)
         urls.extend(playlist_urls)
         logger.info(f"播放列表包含 {len(playlist_urls)} 个视频")
@@ -346,8 +352,9 @@ def pipeline(ctx, url, playlist, file, title, gpus, force):
     
     if playlist:
         logger.info(f"获取播放列表: {playlist}")
-        downloader = _get_youtube_downloader_cls()(
+        downloader_kwargs = dict(
             proxy=config.get_stage_proxy("downloader"),
+            proxy_candidates=config.get_stage_proxy_candidates("downloader"),
             video_format=config.downloader.youtube.format,
             cookies_file=config.downloader.youtube.cookies_file,
             remote_components=config.downloader.youtube.remote_components,
@@ -355,6 +362,11 @@ def pipeline(ctx, url, playlist, file, title, gpus, force):
             download_cooldown=config.downloader.youtube.download_delay,
             max_concurrent_downloads=getattr(config.concurrency, "max_concurrent_downloads", 1),
         )
+        if hasattr(config, "get_stage_proxy_for_client"):
+            downloader_kwargs["trust_env"] = (
+                config.get_stage_proxy_for_client("downloader") != "__VAT_DIRECT__"
+            )
+        downloader = _get_youtube_downloader_cls()(**downloader_kwargs)
         playlist_urls = downloader.get_playlist_urls(playlist)
         sources.extend(playlist_urls)
         logger.info(f"播放列表包含 {len(playlist_urls)} 个视频")
@@ -823,6 +835,14 @@ def process(ctx, video_id, process_all, playlist, stages, gpu, force, dry_run, c
                 gpu_id = int(gpu.split(':')[1])
             except (IndexError, ValueError):
                 pass
+            if gpu_id is not None and 'CUDA_VISIBLE_DEVICES' in os.environ:
+                from ..utils.gpu import get_visible_gpu_ids
+                visible_gpu_ids = get_visible_gpu_ids()
+                if gpu_id < 0 or gpu_id >= len(visible_gpu_ids):
+                    raise click.ClickException(
+                        f'GPU 可见索引 {gpu_id} 越界，可见物理设备: {visible_gpu_ids}'
+                    )
+                gpu_id = visible_gpu_ids[gpu_id]
     
     step_names = [s.value for s in target_steps]
     total = len(video_ids)
@@ -984,6 +1004,7 @@ def _auto_season_sync(config, db, logger, playlist_id: str, retry_delay_minutes:
             lock_db_path=lock_db_path,
             upload_interval=upload_interval,
             max_concurrent_uploads=max_concurrent_uploads,
+            proxy=config.get_stage_proxy_for_client("uploader") if hasattr(config, "get_stage_proxy_for_client") else None,
         )
         
         # 第一次尝试
@@ -1015,6 +1036,7 @@ def _auto_season_sync(config, db, logger, playlist_id: str, retry_delay_minutes:
             lock_db_path=lock_db_path,
             upload_interval=upload_interval,
             max_concurrent_uploads=max_concurrent_uploads,
+            proxy=config.get_stage_proxy_for_client("uploader") if hasattr(config, "get_stage_proxy_for_client") else None,
         )
         
         logger.info(f"=== Season Sync: 第2次尝试 (playlist={playlist_id}) ===")
@@ -1638,7 +1660,7 @@ def upload_video(ctx, video_id, upload_playlist_id, platform, season, dry_run):
         return
     
     # 渲染上传元数据
-    from ..uploaders.template import render_upload_metadata
+    from ..uploaders.template import render_upload_metadata, validate_upload_metadata
     
     bilibili_config = config.uploader.bilibili
     templates = {}
@@ -1684,6 +1706,10 @@ def upload_video(ctx, video_id, upload_playlist_id, platform, season, dry_run):
     
     # 渲染元数据
     rendered = render_upload_metadata(video, templates, playlist_info)
+    try:
+        validate_upload_metadata(rendered, templates, video.id)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     
     click.echo(f"\n视频: {video_id}")
     click.echo(f"文件: {final_video}")
@@ -1719,6 +1745,7 @@ def upload_video(ctx, video_id, upload_playlist_id, platform, season, dry_run):
             lock_db_path=config.storage.database_path,
             upload_interval=bilibili_config.upload_interval,
             max_concurrent_uploads=getattr(config.concurrency, "max_concurrent_uploads", 1),
+            proxy=config.get_stage_proxy_for_client("uploader"),
         )
         
         # 查找封面
@@ -1851,6 +1878,7 @@ def upload_sync(ctx, playlist, retry_delay):
             lock_db_path=config.storage.database_path,
             upload_interval=bilibili_config.upload_interval,
             max_concurrent_uploads=getattr(config.concurrency, "max_concurrent_uploads", 1),
+            proxy=config.get_stage_proxy_for_client("uploader"),
         )
         
         # 第一次同步
@@ -1883,6 +1911,7 @@ def upload_sync(ctx, playlist, retry_delay):
                 lock_db_path=config.storage.database_path,
                 upload_interval=bilibili_config.upload_interval,
                 max_concurrent_uploads=getattr(config.concurrency, "max_concurrent_uploads", 1),
+                proxy=config.get_stage_proxy_for_client("uploader"),
             )
             click.echo("开始重试...")
             result2 = season_sync(db, uploader2, playlist)
@@ -1922,7 +1951,7 @@ def upload_update_info(ctx, playlist, dry_run, yes):
     logger = get_logger()
     db = Database(config.storage.database_path, output_base_dir=config.storage.output_dir)
     
-    from ..uploaders.template import render_upload_metadata
+    from ..uploaders.template import render_upload_metadata, validate_upload_metadata
     
     playlist_service = _get_playlist_service_cls()(db)
     pl = playlist_service.get_playlist(playlist)
@@ -1973,6 +2002,10 @@ def upload_update_info(ctx, playlist, dry_run, yes):
             'uploader_name': pl_upload_config.get('uploader_name', ''),
         }
         rendered = render_upload_metadata(v, templates, playlist_info)
+        try:
+            validate_upload_metadata(rendered, templates, v.id)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         new_title = rendered['title'][:80]
         new_desc = rendered['description'][:2000]
         
@@ -2017,6 +2050,7 @@ def upload_update_info(ctx, playlist, dry_run, yes):
             lock_db_path=config.storage.database_path,
             upload_interval=bilibili_config.upload_interval,
             max_concurrent_uploads=getattr(config.concurrency, "max_concurrent_uploads", 1),
+            proxy=config.get_stage_proxy_for_client("uploader"),
         )
         
         success = 0
@@ -2091,6 +2125,7 @@ def upload_sync_db(ctx, season, playlist, dry_run):
             lock_db_path=config.storage.database_path,
             upload_interval=bilibili_config.upload_interval,
             max_concurrent_uploads=getattr(config.concurrency, "max_concurrent_uploads", 1),
+            proxy=config.get_stage_proxy_for_client("uploader"),
         )
         
         # 1. 获取合集中的所有视频

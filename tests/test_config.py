@@ -3,9 +3,12 @@ config.py 单元测试
 
 测试配置加载、字段默认值、新增字段（download_delay 等）。
 """
+import os
+
 import pytest
 from vat.config import (
     Config, YouTubeDownloaderConfig, GPUConfig, DownloaderConfig, ConcurrencyConfig,
+    DIRECT_PROXY_SENTINEL,
 )
 
 
@@ -42,7 +45,7 @@ def _minimal_config_dict(**overrides):
                 'min_words_cjk': 5, 'min_words_english': 3,
                 'model': 'gpt-4', 'enable_chunking': False,
                 'chunk_size_sentences': 50, 'chunk_overlap_sentences': 2,
-                'chunk_min_threshold': 100,
+                'chunk_min_threshold': 100, 'chunk_concurrency': 3,
             },
         },
         'translator': {
@@ -89,6 +92,17 @@ class TestConfigFromDict:
         config = Config.from_dict(_minimal_config_dict())
         assert config is not None
 
+    def test_split_chunk_concurrency_defaults_and_is_validated(self):
+        data = _minimal_config_dict()
+        data['asr']['split'].pop('chunk_concurrency')
+        config = Config.from_dict(data)
+        assert config.asr.split.chunk_concurrency == 3
+
+        data = _minimal_config_dict()
+        data['asr']['split']['chunk_concurrency'] = 0
+        with pytest.raises(ValueError, match='chunk_concurrency'):
+            Config.from_dict(data)
+
     def test_gpu_config(self):
         config = Config.from_dict(_minimal_config_dict())
         assert config.gpu.device == "auto"
@@ -114,6 +128,65 @@ class TestConfigFromDict:
         ))
         assert config.llm.is_available() is True
 
+    def test_stage_llm_models_fall_back_to_global_model(self):
+        config = Config.from_dict(_minimal_config_dict(
+            asr={"split": {"model": ""}},
+            translator={"llm": {"model": ""}},
+            llm={"api_key": "k", "base_url": "https://llm.example/v1", "model": "global-model"},
+        ))
+
+        assert config.get_stage_llm_credentials("split")["model"] == "global-model"
+        assert config.get_stage_llm_credentials("translate")["model"] == "global-model"
+
+    def test_stage_llm_availability_uses_stage_credentials_when_global_is_empty(self, monkeypatch):
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        config = Config.from_dict(_minimal_config_dict(
+            llm={"api_key": "", "base_url": ""},
+            asr={
+                "split": {
+                    "api_key": "stage-key",
+                    "base_url": "https://split.example/v1",
+                }
+            },
+            downloader={
+                "video_info_translate": {
+                    "api_key": "metadata-key",
+                    "base_url": "https://metadata.example/v1",
+                }
+            },
+        ))
+
+        assert config.is_stage_llm_available("split") is True
+        assert config.is_stage_llm_available("video_info_translate") is True
+        assert config.is_stage_llm_available("translate") is False
+
+    def test_stage_llm_availability_accepts_environment_only_credentials(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://env.example/v1")
+        config = Config.from_dict(_minimal_config_dict(
+            llm={"api_key": "", "base_url": ""},
+        ))
+        assert config.is_stage_llm_available("translate") is True
+
+    def test_vertex_stage_api_key_is_available_without_global_api_key(self):
+        config = Config.from_dict(_minimal_config_dict(
+            llm={
+                "api_key": "",
+                "base_url": "",
+                "provider": "vertex_native",
+                "auth_mode": "api_key",
+            },
+            downloader={
+                "video_info_translate": {
+                    "api_key": "stage-key",
+                    "base_url": "",
+                }
+            },
+        ))
+
+        assert config.is_stage_llm_available("video_info_translate") is True
+
 
 class TestYouTubeDownloaderConfig:
     """YouTubeDownloaderConfig 字段测试"""
@@ -126,6 +199,16 @@ class TestYouTubeDownloaderConfig:
     def test_explicit_download_delay(self):
         cfg = YouTubeDownloaderConfig(format='best', max_workers=1, download_delay=30)
         assert cfg.download_delay == 30
+
+    def test_default_quality_policy_uses_source_maximum(self):
+        cfg = YouTubeDownloaderConfig(format='best', max_workers=1)
+        assert cfg.min_height == 0
+        assert cfg.require_best_quality is True
+
+    def test_default_duration_gate_rejects_truncated_media(self):
+        cfg = YouTubeDownloaderConfig(format='best', max_workers=1)
+        assert cfg.min_duration_ratio == 0.9
+        assert cfg.duration_tolerance_seconds == 30
 
     def test_default_cookies_file(self):
         cfg = YouTubeDownloaderConfig(format='best', max_workers=1)
@@ -188,6 +271,41 @@ class TestConcurrencyConfig:
 
 class TestProxyConfig:
     """ProxyConfig 及 get_stage_proxy fallback 链测试"""
+
+    def test_empty_global_proxy_preserves_external_environment(self, monkeypatch):
+        """空配置不能把机器/容器已经提供的代理环境变量删掉。"""
+        external = {
+            "HTTP_PROXY": "http://external-http:8080",
+            "HTTPS_PROXY": "http://external-https:8080",
+            "http_proxy": "http://external-http-lower:8080",
+            "https_proxy": "http://external-https-lower:8080",
+        }
+        for name, value in external.items():
+            monkeypatch.setenv(name, value)
+
+        Config.from_dict(_minimal_config_dict(proxy={"http_proxy": ""}))
+
+        for name, value in external.items():
+            assert os.environ.get(name) == value
+
+    def test_configured_proxy_restores_external_environment_when_cleared(self, monkeypatch):
+        """Web 重载从配置代理切回空值时应恢复配置前环境。"""
+        external = {
+            "HTTP_PROXY": "http://external-http:8080",
+            "HTTPS_PROXY": "http://external-https:8080",
+            "http_proxy": "http://external-http-lower:8080",
+            "https_proxy": "http://external-https-lower:8080",
+        }
+        for name, value in external.items():
+            monkeypatch.setenv(name, value)
+
+        Config.from_dict(_minimal_config_dict(proxy={"http_proxy": "http://vat:7890"}))
+        assert all(os.environ.get(name) == "http://vat:7890" for name in external)
+
+        Config.from_dict(_minimal_config_dict(proxy={"http_proxy": ""}))
+
+        for name, value in external.items():
+            assert os.environ.get(name) == value
 
     def test_global_only(self):
         """无 override 时所有环节都使用全局代理"""
@@ -271,6 +389,20 @@ class TestProxyConfig:
         ))
         assert config.proxy.overrides == {'llm': 'http://l:2', 'downloader': 'http://d:3'}
 
+    def test_downloader_proxy_candidates_preserve_order(self):
+        config = Config.from_dict(_minimal_config_dict(proxy={
+            "http_proxy": "http://global:7890",
+            "candidates": {"downloader": ["http://a:1", "http://b:2"]},
+        }))
+        assert config.get_stage_proxy_candidates("downloader") == ["http://a:1", "http://b:2"]
+
+    def test_proxy_client_route_direct_override_is_safe(self):
+        config = Config.from_dict(_minimal_config_dict(proxy={
+            "http_proxy": "http://global:7890",
+            "translate": "direct",
+        }))
+        assert config.proxy.get_stage_proxy_for_client("translate") == "__VAT_DIRECT__"
+
     def test_empty_override_ignored(self):
         """空字符串的 override 被忽略（在 from_dict 中过滤）"""
         config = Config.from_dict(_minimal_config_dict(
@@ -278,6 +410,61 @@ class TestProxyConfig:
         ))
         assert 'llm' not in config.proxy.overrides
         assert config.get_stage_proxy("translate") == "http://g:1"
+
+    def test_direct_override_bypasses_global_proxy(self):
+        config = Config.from_dict(_minimal_config_dict(
+            proxy={"http_proxy": "http://global:7890", "optimize": "direct"}
+        ))
+        assert config.get_stage_proxy("optimize") is None
+        assert config.proxy.is_direct_override("optimize") is True
+        assert config.proxy.is_direct_override("translate") is False
+        assert config.get_stage_proxy("translate") == "http://global:7890"
+
+    def test_direct_override_bypasses_stage_candidates(self):
+        config = Config.from_dict(_minimal_config_dict(proxy={
+            "http_proxy": "http://global:7890",
+            "downloader": "direct",
+            "candidates": {"downloader": ["http://candidate:1"]},
+        }))
+        assert config.get_stage_proxy_candidates("downloader") == []
+
+    def test_direct_fallback_override_bypasses_stage_candidates(self):
+        config = Config.from_dict(_minimal_config_dict(proxy={
+            "http_proxy": "http://global:1",
+            "llm": "direct",
+            "candidates": {"translate": ["http://candidate:1"]},
+        }))
+
+        assert config.get_stage_proxy_for_client("translate") == DIRECT_PROXY_SENTINEL
+        assert config.get_stage_proxy_candidates("translate") == []
+
+    def test_explicit_direct_is_preserved_through_stage_fallback_chain(self):
+        config = Config.from_dict(_minimal_config_dict(
+            proxy={"http_proxy": "http://global:7890", "translate": "direct"}
+        ))
+
+        assert config.get_stage_proxy_for_client("translate") == "__VAT_DIRECT__"
+        assert config.get_stage_proxy_for_client("optimize") == "__VAT_DIRECT__"
+        assert config.get_stage_proxy_for_client("split") == "http://global:7890"
+
+    def test_global_direct_is_preserved_for_stage_clients(self):
+        config = Config.from_dict(_minimal_config_dict(proxy={"http_proxy": "direct"}))
+
+        assert config.get_stage_proxy("translate") is None
+        assert config.get_stage_proxy_for_client("translate") == "__VAT_DIRECT__"
+
+    def test_quoted_empty_uploader_proxy_is_not_literal_url(self):
+        config = Config.from_dict(_minimal_config_dict(
+            proxy={"http_proxy": "http://global:7890", "uploader": '""'}
+        ))
+        assert config.get_stage_proxy("uploader") == "http://global:7890"
+
+    def test_uploader_does_not_inherit_llm_proxy(self):
+        config = Config.from_dict(_minimal_config_dict(
+            proxy={"http_proxy": "http://global:7890", "llm": "http://llm:2222"}
+        ))
+        assert config.get_stage_proxy("translate") == "http://llm:2222"
+        assert config.get_stage_proxy("uploader") == "http://global:7890"
 
 
 class TestConfigLoadFromFile:

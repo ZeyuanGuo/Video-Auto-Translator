@@ -36,7 +36,10 @@ _HEARTBEAT_INTERVAL = 30
 _HEARTBEAT_TIMEOUT = _HEARTBEAT_INTERVAL * 3  # 90 秒
 
 # 获取锁的轮询间隔范围（秒），指数退避
-_POLL_MIN_INTERVAL = 1.0
+# Resource permits may be short-lived. Poll promptly so max_concurrent > 1
+# does not collapse to serial execution while a free slot waits for the next
+# one-second retry; exponential backoff still limits sustained contention.
+_POLL_MIN_INTERVAL = 0.1
 _POLL_MAX_INTERVAL = 15.0
 
 # SQLite 连接配置
@@ -377,13 +380,27 @@ class ResourceLock:
             except sqlite3.IntegrityError:
                 conn.rollback()
                 return False
-        except Exception as e:
-            logger.warning(f"尝试获取锁 '{self.resource_type}' 时出错: {e}")
+        except sqlite3.OperationalError as e:
+            # A transient SQLite lock is a normal contention signal and can
+            # participate in acquire() polling. Corruption, missing schema,
+            # or malformed SQL must fail immediately instead of becoming a
+            # misleading minutes-long resource-lock timeout.
+            if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                logger.error(f"资源锁数据库错误，拒绝静默重试 '{self.resource_type}': {e}")
+                raise
+            logger.debug(f"资源锁数据库暂时忙 '{self.resource_type}': {e}")
             try:
                 conn.rollback()
             except Exception:
                 pass
             return False
+        except Exception as e:
+            logger.error(f"尝试获取锁 '{self.resource_type}' 时发生未预期错误: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 

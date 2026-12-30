@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from vat.models import Video, Playlist, SourceType, TaskStatus, DEFAULT_STAGE_SEQUENCE, is_task_status_satisfied
 from vat.database import Database
 from vat.downloaders import YouTubeDownloader, VideoInfoResult
+from vat.downloaders.youtube import is_restricted_youtube_entry, is_upcoming_event_error
 from vat.utils.logger import setup_logger
 
 # 避免循环导入，Config 仅用于类型标注
@@ -83,6 +84,7 @@ class SyncPlaylistPreparedState:
     existing_videos: List[str]
     new_video_candidates: Dict[str, Dict[str, Any]]
     existing_playlist_updates: List[tuple[str, int]]
+    watch_new_videos: List[str] = field(default_factory=list)
     should_apply_fetch_results: bool = False
     pruned_stale_existing_videos: Set[str] = field(default_factory=set)
     fetch_results: List[tuple[str, VideoInfoResult]] = field(default_factory=list)
@@ -95,6 +97,7 @@ class SyncResult:
     new_videos: List[str]  # 新增视频 ID 列表
     existing_videos: List[str]  # 已存在视频 ID 列表
     total_videos: int
+    watch_new_videos: List[str] = field(default_factory=list)
     
     @property
     def new_count(self) -> int:
@@ -142,6 +145,12 @@ class PlaylistService:
                 "cookies_file": yt_cfg.cookies_file,
                 "remote_components": yt_cfg.remote_components,
             }
+            if hasattr(self._config, "get_stage_proxy_candidates"):
+                downloader_kwargs["proxy_candidates"] = self._config.get_stage_proxy_candidates("downloader")
+            if hasattr(self._config, "get_stage_proxy_for_client"):
+                downloader_kwargs["trust_env"] = (
+                    self._config.get_stage_proxy_for_client("downloader") != "__VAT_DIRECT__"
+                )
             if storage is not None and getattr(storage, "database_path", ""):
                 downloader_kwargs["lock_db_path"] = storage.database_path
             if hasattr(yt_cfg, "download_delay"):
@@ -236,10 +245,11 @@ class PlaylistService:
             existing_videos=sync_plan['existing_videos'],
             new_video_candidates=sync_plan['new_video_candidates'],
             existing_playlist_updates=sync_plan['existing_playlist_updates'],
+            watch_new_videos=sync_plan['watch_new_videos'],
         )
 
         videos_to_fetch = sync_plan['videos_to_fetch']
-        if fetch_upload_dates and videos_to_fetch:
+        if videos_to_fetch:
             adjusted = self._fetch_and_prune_sync_candidates(
                 new_videos=prepared.new_videos,
                 existing_videos=prepared.existing_videos,
@@ -249,12 +259,17 @@ class PlaylistService:
                 videos_to_fetch=videos_to_fetch,
                 callback=callback,
             )
+            adjusted_new_video_ids = set(adjusted['new_videos'])
             prepared = SyncPlaylistPreparedState(
                 total_videos=prepared.total_videos,
                 new_videos=adjusted['new_videos'],
                 existing_videos=adjusted['existing_videos'],
                 new_video_candidates=adjusted['new_video_candidates'],
                 existing_playlist_updates=adjusted['existing_playlist_updates'],
+                watch_new_videos=[
+                    video_id for video_id in prepared.watch_new_videos
+                    if video_id in adjusted_new_video_ids
+                ],
                 should_apply_fetch_results=True,
                 pruned_stale_existing_videos=adjusted['pruned_stale_existing_videos'],
                 fetch_results=adjusted['fetch_results'],
@@ -273,6 +288,16 @@ class PlaylistService:
         callback: Callable[[str], None],
     ) -> SyncResult:
         """提交 sync_playlist 规划结果：落库、应用 fetch 结果并 finalize。"""
+        if auto_add_videos and prepared.watch_new_videos:
+            # Persist intent before membership: a restart after sync must not
+            # reinterpret every recent member (including backfill) as new.
+            playlist = self.db.get_playlist(playlist_id)
+            metadata = dict(playlist.metadata or {})
+            metadata['watch_pending_video_ids'] = list(dict.fromkeys(
+                metadata.get('watch_pending_video_ids', []) + prepared.watch_new_videos
+            ))
+            self.db.update_playlist(playlist_id, metadata=metadata)
+
         self._persist_sync_members(
             playlist_id=playlist_id,
             total_videos=prepared.total_videos,
@@ -298,6 +323,7 @@ class PlaylistService:
             total_videos=prepared.total_videos,
             new_videos=prepared.new_videos,
             existing_videos=prepared.existing_videos,
+            watch_new_videos=prepared.watch_new_videos,
             callback=callback,
         )
 
@@ -362,22 +388,27 @@ class PlaylistService:
         callback(f"Playlist 共 {membership_plan['total_videos']} 个视频")
 
         refresh_plan = {'videos_needing_refresh': [], 'stale_zero_index_existing_videos': set()}
-        if fetch_upload_dates and membership_plan['existing_videos']:
+        if membership_plan['existing_videos']:
             refresh_plan = self._plan_existing_video_refreshes(
                 playlist_id=playlist_id,
                 existing_videos=membership_plan['existing_videos'],
                 callback=callback,
+                active_state_only=not fetch_upload_dates,
             )
 
         return {
             'total_videos': membership_plan['total_videos'],
             'new_videos': membership_plan['new_videos'],
+            'watch_new_videos': membership_plan['watch_new_videos'],
             'existing_videos': membership_plan['existing_videos'],
             'new_video_candidates': membership_plan['new_video_candidates'],
             'existing_playlist_updates': membership_plan['existing_playlist_updates'],
             'videos_needing_refresh': refresh_plan['videos_needing_refresh'],
             'stale_zero_index_existing_videos': refresh_plan['stale_zero_index_existing_videos'],
-            'videos_to_fetch': membership_plan['new_videos'] + refresh_plan['videos_needing_refresh'],
+            'videos_to_fetch': (
+                (membership_plan['new_videos'] if fetch_upload_dates else [])
+                + refresh_plan['videos_needing_refresh']
+            ),
         }
 
     def _plan_sync_membership_candidates(
@@ -392,9 +423,12 @@ class PlaylistService:
         total_videos = len(entries)
 
         new_videos = []
+        watch_new_videos = []
         existing_videos = []
         new_video_candidates: Dict[str, Dict[str, Any]] = {}
         existing_playlist_updates: List[tuple[str, int]] = []
+        restricted_count = 0
+        found_existing_boundary = False
 
         for index, entry in enumerate(entries, start=1):
             if entry is None:
@@ -407,18 +441,45 @@ class PlaylistService:
             if video_id in existing_video_ids:
                 existing_videos.append(video_id)
                 existing_playlist_updates.append((video_id, index))
+                if not found_existing_boundary:
+                    live_status = entry.get('live_status')
+                    if not live_status:
+                        video = self.db.get_video(video_id)
+                        assert video is not None, f"Playlist member {video_id} has no video record"
+                        live_status = (video.metadata or {}).get('live_status')
+                    # Pinned appointments/live streams can precede newer VODs.
+                    # Only a known non-active entry defines the content boundary.
+                    if live_status not in {'is_upcoming', 'is_live'}:
+                        found_existing_boundary = True
+                continue
+
+            if is_restricted_youtube_entry(entry.get('availability'), entry.get('title', '')):
+                restricted_count += 1
                 continue
 
             new_videos.append(video_id)
+            if existing_video_ids and not found_existing_boundary:
+                # Channel videos tabs are ordered newest-first. Only unseen
+                # entries before the first known non-active member are newer than
+                # the previous sync high-water mark; later unseen entries are
+                # historical backfill and must not trigger automatic uploads.
+                watch_new_videos.append(video_id)
             new_video_candidates[video_id] = {
                 'entry': entry,
                 'playlist_index': index,
                 'existing_video': self.db.get_video(video_id) if auto_add_videos else None,
             }
 
+        if restricted_count:
+            logger.info(
+                f"忽略 {restricted_count} 个明确会员限定/私有条目，"
+                "不添加 Playlist 成员或处理任务"
+            )
+
         return {
             'total_videos': total_videos,
             'new_videos': new_videos,
+            'watch_new_videos': watch_new_videos,
             'existing_videos': existing_videos,
             'new_video_candidates': new_video_candidates,
             'existing_playlist_updates': existing_playlist_updates,
@@ -430,6 +491,7 @@ class PlaylistService:
         playlist_id: str,
         existing_videos: List[str],
         callback: Callable[[str], None],
+        active_state_only: bool = False,
     ) -> Dict[str, Any]:
         """规划已存在视频中需要补抓元信息的对象及其 stale 索引成员。"""
         videos_needing_refresh = []
@@ -438,6 +500,22 @@ class PlaylistService:
         for vid in existing_videos:
             video = self.db.get_video(vid)
             if video is None:
+                continue
+            metadata = video.metadata or {}
+            if active_state_only:
+                # Watch discovery normally avoids per-video metadata calls.
+                # Still re-probe entries that look live/upcoming or have no
+                # duration, otherwise a failed live-end refresh remains stale
+                # forever while the Watch loop keeps running.
+                active_state = metadata.get('live_status') in {'is_upcoming', 'is_live'}
+                missing_duration = metadata.get('duration') in (None, '', 0)
+                if not (active_state or missing_duration):
+                    continue
+                videos_needing_refresh.append(vid)
+                pv_info = self.db.get_playlist_video_info(playlist_id, vid)
+                current_index = (pv_info.get('upload_order_index') or 0) if pv_info else 0
+                if current_index == 0:
+                    stale_zero_index_existing_videos.add(vid)
                 continue
             if not self._should_refresh_existing_video_info(video):
                 continue
@@ -555,6 +633,11 @@ class PlaylistService:
         existing_playlist_updates: List[tuple[str, int]],
     ) -> None:
         """回写当前 playlist 中已存在成员的索引。"""
+        batch_update = getattr(self.db, "update_videos_playlist_info_batch", None)
+        if batch_update is not None:
+            batch_update(playlist_id, existing_playlist_updates)
+            return
+        # 保持最小数据库替身/旧调用方可用；正式 Database 总是走上面的单事务路径。
         for vid, index in existing_playlist_updates:
             self.db.update_video_playlist_info(vid, playlist_id, index)
 
@@ -636,7 +719,7 @@ class PlaylistService:
             self._remove_stale_unavailable_video(playlist_id, vid, callback)
 
         for vid, result in fetch_results:
-            if result.ok and result.upload_date:
+            if result.ok:
                 self._apply_video_info_to_db(vid, result.info)
                 self._submit_translate_task(vid, result.info)
 
@@ -652,6 +735,7 @@ class PlaylistService:
         total_videos: int,
         new_videos: List[str],
         existing_videos: List[str],
+        watch_new_videos: List[str],
         callback: Callable[[str], None],
     ) -> SyncResult:
         """完成 sync_playlist 尾部收尾：分配索引、刷新快照并返回结果。"""
@@ -672,6 +756,7 @@ class PlaylistService:
             new_videos=new_videos,
             existing_videos=existing_videos,
             total_videos=total_videos,
+            watch_new_videos=watch_new_videos,
         )
 
     def _collect_fetch_results(
@@ -729,6 +814,8 @@ class PlaylistService:
             'thumbnail': thumb,
             'upload_date': entry.get('upload_date') or '',
         }
+        if entry.get('availability'):
+            entry_meta['availability'] = entry['availability']
         if entry.get('description'):
             entry_meta['description'] = entry['description']
         if entry.get('live_status'):
@@ -775,6 +862,8 @@ class PlaylistService:
         new_live_status = info.get('live_status')
         if new_live_status:
             metadata['live_status'] = new_live_status
+        if info.get('release_timestamp') is not None:
+            metadata['release_timestamp'] = info['release_timestamp']
         metadata['view_count'] = info.get('view_count') or 0
         metadata['like_count'] = info.get('like_count') or 0
         metadata['_video_info'] = dict(info)
@@ -888,6 +977,16 @@ class PlaylistService:
             metadata = video.metadata or {}
             metadata['upload_date'] = interpolated_date
             metadata['upload_date_interpolated'] = True
+
+            if (
+                not result.ok
+                and result.error_message
+                and is_upcoming_event_error(result.error_message)
+            ):
+                # Keep the temporary appointment state explicit.  Otherwise
+                # Watch cannot distinguish an upcoming event from an old
+                # record with incomplete metadata and will never refresh it.
+                metadata['live_status'] = 'is_upcoming'
             
             if result.is_unavailable:
                 # 视频永久不可用：标记 unavailable
@@ -1031,7 +1130,13 @@ class PlaylistService:
                 from vat.config import load_config
                 config = load_config()
                 
-                if not config.llm.is_available():
+                stage_available = getattr(config, "is_stage_llm_available", None)
+                is_available = (
+                    stage_available("video_info_translate")
+                    if callable(stage_available)
+                    else config.llm.is_available()
+                )
+                if not is_available:
                     logger.debug(f"LLM 配置不可用，跳过视频 {video_id} 的翻译")
                     return
                 
@@ -1052,7 +1157,11 @@ class PlaylistService:
                     model=vit_cfg.model or config.llm.model,
                     api_key=vit_cfg.api_key,
                     base_url=vit_cfg.base_url,
-                    proxy=config.get_stage_proxy("video_info_translate") or "",
+                    proxy=(
+                        config.get_stage_proxy_for_client("video_info_translate")
+                        if hasattr(config, "get_stage_proxy_for_client")
+                        else config.get_stage_proxy("video_info_translate")
+                    ) or "",
                 )
                 
                 title = video_info.get('title')

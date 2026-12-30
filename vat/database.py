@@ -16,6 +16,7 @@ import sqlite3
 import json
 import time
 import threading
+import os
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Set
@@ -31,7 +32,7 @@ from .utils.logger import setup_logger
 logger = setup_logger("database")
 
 # 当前数据库版本
-DB_VERSION = 7
+DB_VERSION = 9
 
 # SQLite 并发配置
 # 高并发场景（20+ 线程 + WebUI 进程）需要足够长的超时
@@ -43,6 +44,18 @@ _DB_RETRY_BASE_DELAY = 1.0      # 重试基础延迟（秒），指数退避
 # 已完成初始化的数据库路径集合（避免多线程重复跑 DDL 竞争写锁）
 _initialized_databases: set = set()
 _init_lock = threading.Lock()
+
+
+def _process_identity(pid: int) -> str:
+    """Return Linux process start marker, avoiding PID-reuse ownership bugs."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text()
+        _, after_comm = raw.rsplit(")", 1)
+        fields = after_comm.split()
+        # after_comm starts at field 3 (state); field 22 is index 19 here.
+        return fields[19]
+    except (OSError, ValueError, IndexError):
+        return ""
 
 
 class Database:
@@ -180,6 +193,9 @@ class Database:
                     started_at TIMESTAMP,
                     completed_at TIMESTAMP,
                     error_message TEXT,
+                    owner_pid INTEGER,
+                    owner_started_at TIMESTAMP,
+                    heartbeat_at TIMESTAMP,
                     FOREIGN KEY (video_id) REFERENCES videos(id)
                 )
             """)
@@ -191,6 +207,16 @@ class Database:
                 # 更新版本
                 cursor.execute("DELETE FROM db_version")
                 cursor.execute("INSERT INTO db_version (version) VALUES (?)", (DB_VERSION,))
+
+            # Older long-running workers can still write terminal rows after a
+            # migration. Keep this idempotent repair on every initialization so
+            # Web/Watch status never depends on which worker wrote the row.
+            cursor.execute(
+                """UPDATE tasks
+                   SET completed_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+                   WHERE status IN ('completed', 'failed', 'skipped')
+                     AND completed_at IS NULL"""
+            )
             
             # 创建索引（迁移后执行，确保所有列都存在）
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_video_id ON tasks(video_id)")
@@ -426,6 +452,30 @@ class Database:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_ws_status ON watch_sessions(status)")
             
             logger.info("数据库迁移 v6 -> v7 完成")
+
+        if from_version < 8:
+            logger.info("执行数据库迁移 v7 -> v8: 添加任务 owner/heartbeat 字段")
+            for column, definition in (
+                ("owner_pid", "INTEGER"),
+                ("owner_started_at", "TIMESTAMP"),
+                ("heartbeat_at", "TIMESTAMP"),
+            ):
+                try:
+                    cursor.execute(f"ALTER TABLE tasks ADD COLUMN {column} {definition}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
+            logger.info("数据库迁移 v7 -> v8 完成")
+
+        if from_version < 9:
+            logger.info("执行数据库迁移 v8 -> v9: 补齐终态任务结束时间")
+            cursor.execute(
+                """UPDATE tasks
+                   SET completed_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+                   WHERE status IN ('completed', 'failed', 'skipped')
+                     AND completed_at IS NULL"""
+            )
+            logger.info("数据库迁移 v8 -> v9 完成")
     
     def add_video(self, video: Video) -> None:
         """添加视频记录
@@ -848,18 +898,30 @@ class Database:
         def _do_insert():
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                owner_pid = os.getpid() if task.status == TaskStatus.RUNNING else None
+                owner_marker = _process_identity(owner_pid) if owner_pid else None
+                now = datetime.now()
+                heartbeat = now if owner_pid else None
+                started_at = task.started_at or (now if owner_pid else None)
+                completed_at = task.completed_at
+                if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.SKIPPED):
+                    completed_at = completed_at or now
                 cursor.execute("""
                     INSERT INTO tasks 
-                    (video_id, step, status, gpu_id, started_at, completed_at, error_message)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (video_id, step, status, gpu_id, started_at, completed_at, error_message,
+                     owner_pid, owner_started_at, heartbeat_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     task.video_id,
                     task.step.value,
                     task.status.value,
                     task.gpu_id,
-                    task.started_at,
-                    task.completed_at,
-                    task.error_message
+                    started_at,
+                    completed_at,
+                    task.error_message,
+                    owner_pid,
+                    owner_marker,
+                    heartbeat,
                 ))
                 result[0] = cursor.lastrowid
         self._retry_on_locked(_do_insert)
@@ -904,7 +966,30 @@ class Database:
         """
         def _do_update():
             with self.get_connection() as conn:
+                # Selection and first INSERT must be one write transaction;
+                # otherwise simultaneous first updates create duplicate rows.
+                conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
+                updates = {'status': status.value}
+                now = datetime.now()
+                if status == TaskStatus.RUNNING:
+                    updates.update(
+                        started_at=now,
+                        owner_pid=os.getpid(),
+                        owner_started_at=_process_identity(os.getpid()),
+                        heartbeat_at=now,
+                        completed_at=None,
+                    )
+                elif status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.SKIPPED):
+                    updates.update(
+                        completed_at=now,
+                        owner_pid=None,
+                        owner_started_at=None,
+                        heartbeat_at=None,
+                    )
+                if status in (TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.SKIPPED):
+                    updates['error_message'] = None
+                updates.update(kwargs)
                 
                 # 获取最新的该步骤任务
                 cursor.execute("""
@@ -915,42 +1000,15 @@ class Database:
                 row = cursor.fetchone()
                 
                 if not row:
-                    # 如果任务不存在，创建新任务
-                    task = Task(
-                        video_id=video_id,
-                        step=step,
-                        status=status,
-                        **kwargs
+                    columns = ', '.join(updates)
+                    placeholders = ', '.join('?' for _ in updates)
+                    cursor.execute(
+                        f"INSERT INTO tasks (video_id, step, {columns}) VALUES (?, ?, {placeholders})",
+                        [video_id, step.value] + list(updates.values()),
                     )
-                    # 直接在当前连接中插入，避免嵌套 _retry_on_locked
-                    cursor.execute("""
-                        INSERT INTO tasks 
-                        (video_id, step, status, gpu_id, started_at, completed_at, error_message)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        task.video_id,
-                        task.step.value,
-                        task.status.value,
-                        task.gpu_id,
-                        task.started_at,
-                        task.completed_at,
-                        task.error_message
-                    ))
                     return
                 
                 task_id = row['id']
-                
-                # 更新任务
-                updates = {'status': status.value}
-                if status == TaskStatus.RUNNING and 'started_at' not in kwargs:
-                    updates['started_at'] = datetime.now()
-                if status == TaskStatus.COMPLETED and 'completed_at' not in kwargs:
-                    updates['completed_at'] = datetime.now()
-                # 任务开始运行或成功完成时清除旧的错误信息
-                if status in (TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.SKIPPED) and 'error_message' not in kwargs:
-                    updates['error_message'] = None
-                
-                updates.update(kwargs)
                 
                 set_clause = ', '.join(f"{k} = ?" for k in updates.keys())
                 values = list(updates.values()) + [task_id]
@@ -958,6 +1016,53 @@ class Database:
                 cursor.execute(f"UPDATE tasks SET {set_clause} WHERE id = ?", values)
         
         self._retry_on_locked(_do_update)
+
+    def heartbeat_task(self, video_id: str, step: TaskStep) -> None:
+        """Refresh the owner heartbeat for a running task."""
+        with self.get_connection() as conn:
+            pid = os.getpid()
+            marker = _process_identity(pid)
+            conn.execute(
+                """UPDATE tasks SET heartbeat_at = ?
+                   WHERE video_id = ? AND step = ? AND status = 'running'
+                     AND owner_pid = ? AND owner_started_at = ?""",
+                (datetime.now(), video_id, step.value, pid, marker),
+            )
+
+    def recover_stale_running_tasks(self, stale_after_seconds: int = 300) -> int:
+        """Fail running tasks whose recorded owner is dead and heartbeat is stale."""
+        now = datetime.now()
+        recovered = 0
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT id, owner_pid, owner_started_at, heartbeat_at FROM tasks
+                   WHERE status = 'running'"""
+            ).fetchall()
+            for row in rows:
+                # Missing metadata cannot prove that an old/direct CLI owner
+                # has exited. Leave unowned rows for explicit reconciliation.
+                if not row['owner_pid'] or not row['owner_started_at']:
+                    continue
+                heartbeat = row["heartbeat_at"]
+                try:
+                    age = (now - datetime.fromisoformat(str(heartbeat))).total_seconds()
+                except (TypeError, ValueError):
+                    age = stale_after_seconds + 1
+                pid = row["owner_pid"]
+                owner_alive = bool(pid and row["owner_started_at"] and
+                                   _process_identity(int(pid)) == str(row["owner_started_at"]))
+                if owner_alive or age < stale_after_seconds:
+                    continue
+                conn.execute(
+                    """UPDATE tasks SET status = 'failed', completed_at = ?,
+                       error_message = ?, owner_pid = NULL,
+                       owner_started_at = NULL, heartbeat_at = NULL
+                       WHERE id = ? AND status = 'running'""",
+                    (now, "任务 owner 已退出且 heartbeat 超时，已自动回收", row["id"]),
+                )
+                recovered += 1
+        return recovered
     
     def get_videos_by_task_status(self, step: Optional[TaskStep] = None, 
                                   status: Optional[TaskStatus] = None) -> List[str]:
@@ -1453,6 +1558,43 @@ class Database:
                 SET playlist_id = ?, playlist_index = ?, updated_at = ?
                 WHERE id = ? AND (playlist_id IS NULL OR playlist_id = ?)
             """, (playlist_id, playlist_index, datetime.now(), video_id, playlist_id))
+
+    def update_videos_playlist_info_batch(
+        self,
+        playlist_id: str,
+        updates: List[tuple[str, int]],
+    ) -> None:
+        """批量更新同一 Playlist 的成员索引，并只提交一次事务。
+
+        Watch 同步通常需要更新数千个已有成员。逐条调用
+        ``update_video_playlist_info`` 会为每个成员创建连接并提交一次
+        SQLite 事务，在 NFS 上会把一次无变化的同步放大成数分钟的写锁。
+        空更新保持 no-op，重复 video_id 时采用最后一次索引。
+        """
+        if not updates:
+            return
+        latest = {video_id: playlist_index for video_id, playlist_index in updates}
+        now = datetime.now()
+
+        def _do_update():
+            with self.get_connection() as conn:
+                conn.executemany(
+                    """INSERT INTO playlist_videos
+                       (playlist_id, video_id, playlist_index, created_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(playlist_id, video_id) DO UPDATE SET
+                           playlist_index = excluded.playlist_index""",
+                    [(playlist_id, video_id, index, now) for video_id, index in latest.items()],
+                )
+                conn.executemany(
+                    """UPDATE videos
+                       SET playlist_id = ?, playlist_index = ?, updated_at = ?
+                       WHERE id = ? AND (playlist_id IS NULL OR playlist_id = ?)""",
+                    [(playlist_id, index, now, video_id, playlist_id)
+                     for video_id, index in latest.items()],
+                )
+
+        self._retry_on_locked(_do_update)
     
     def get_video_playlists(self, video_id: str) -> List[str]:
         """获取视频所属的所有 Playlist ID 列表"""

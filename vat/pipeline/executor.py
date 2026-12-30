@@ -8,9 +8,11 @@ import json
 import logging
 import hashlib
 import traceback
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Callable, Dict, Any
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from ..models import (
     Video, Task, TaskStep, TaskStatus, SourceType,
@@ -18,7 +20,7 @@ from ..models import (
     expand_stage_group, get_required_stages
 )
 from ..database import Database
-from ..config import Config
+from ..config import Config, DIRECT_PROXY_SENTINEL
 from ..downloaders import YouTubeDownloader, BaseDownloader, LocalImporter, DirectURLDownloader
 from ..asr import WhisperASR, ASRData, ASRDataSeg, write_srt, write_ass, split_by_llm, ASRPostProcessor
 from ..translator import LLMTranslator
@@ -32,6 +34,69 @@ from .progress import ProgressTracker, ProgressEvent
 
 
 PASSTHROUGH_CAPABLE_STEPS = {"split", "optimize", "translate"}
+
+
+def _redact_endpoint(value: str) -> str:
+    """Keep stage logs useful without leaking proxy credentials or URL tokens."""
+    if not value:
+        return ""
+    if value == DIRECT_PROXY_SENTINEL:
+        return "DIRECT"
+    try:
+        parsed = urlsplit(str(value))
+        if parsed.scheme and parsed.netloc:
+            host = parsed.hostname or "?"
+            try:
+                port = f":{parsed.port}" if parsed.port else ""
+            except ValueError:
+                port = ""
+            return f"{parsed.scheme}://{host}{port}"
+    except (ValueError, TypeError):
+        pass
+    return str(value).split("?", 1)[0].split("#", 1)[0]
+
+
+def _format_llm_context(config: Config, stage: str) -> str:
+    credentials = config.get_stage_llm_credentials(stage)
+    model = credentials.get("model") or "-"
+    endpoint = _redact_endpoint(credentials.get("base_url", "")) or "ENV/default"
+    name = model.lower()
+    if name.startswith(("gpt-", "o", "claude", "gemini-")):
+        return f"{model} | endpoint={endpoint} | reasoning=xhigh (unsupported 时自动回退)"
+    return f"{model} | endpoint={endpoint}"
+
+
+def _get_http_session_for_stage(config: Config, stage: str):
+    """Create a requests session with explicit proxy/environment semantics."""
+    import requests
+    session = requests.Session()
+    route = config.get_stage_proxy_for_client(stage) if hasattr(config, "get_stage_proxy_for_client") else None
+    direct = route == DIRECT_PROXY_SENTINEL or (
+        hasattr(config, "proxy") and config.proxy.is_direct_override(stage)
+    )
+    session.trust_env = not direct
+    proxy = config.get_stage_proxy(stage)
+    if proxy and not direct:
+        session.proxies.update({"http": proxy, "https": proxy})
+    return session
+
+
+def _request_for_stage(config: Config, stage: str):
+    """Return a GET callable; use a private session only for forced direct."""
+    import requests
+    if not hasattr(config, "proxy"):
+        proxy = config.get_stage_proxy(stage) or ""
+        return lambda url, **kwargs: requests.get(
+            url, proxies={"http": proxy, "https": proxy} if proxy else None, **kwargs
+        )
+    route = config.get_stage_proxy_for_client(stage) if hasattr(config, "get_stage_proxy_for_client") else None
+    if route == DIRECT_PROXY_SENTINEL or config.proxy.is_direct_override(stage):
+        session = _get_http_session_for_stage(config, stage)
+        return session.get
+    proxy = config.get_stage_proxy(stage) or ""
+    return lambda url, **kwargs: requests.get(
+        url, proxies={"http": proxy, "https": proxy} if proxy else None, **kwargs
+    )
 
 class VideoProcessor:
     """单个视频的完整处理流程"""
@@ -100,9 +165,11 @@ class VideoProcessor:
         self._audio_temp_dir = Path(tempfile.gettempdir()) / "vat_audio" / video_id
         self._audio_temp_dir.mkdir(parents=True, exist_ok=True)
         
-        # 设置GPU环境变量
-        if gpu_id is not None:
-            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+        # gpu_id is a physical assignment; a UUID mask preserves that identity
+        # when CUDA omits failed cards. An explicit parent boundary is retained.
+        if gpu_id is not None and "CUDA_VISIBLE_DEVICES" not in os.environ:
+            from ..utils.gpu import set_cuda_visible_devices
+            set_cuda_visible_devices(gpu_id)
             
         # 初始化缓存（由 config 控制是否启用 diskcache）
         from vat.utils.cache import init_caches
@@ -110,10 +177,91 @@ class VideoProcessor:
         
         # 进度追踪器（在 process 方法中初始化）
         self._progress_tracker: Optional[ProgressTracker] = None
+        self._active_task_step: Optional[TaskStep] = None
     
     def _default_progress_callback(self, message: str):
         """默认进度回调"""
         self.logger.info(message)
+
+    def _log_stage_context(self, step: TaskStep) -> None:
+        """Log the effective route/model/artifacts at stage start without secrets."""
+        stage = step.value
+        route_stage = {
+            "download": "downloader",
+            "whisper": "downloader",
+            "split": "split",
+            "optimize": "optimize",
+            "translate": "translate",
+            "embed": "embed",
+            "upload": "uploader",
+        }.get(stage, stage)
+
+        try:
+            route = self.config.get_stage_proxy_for_client(route_stage)
+            candidates = self.config.get_stage_proxy_candidates(route_stage)
+        except (AttributeError, ValueError):
+            route = self.config.get_stage_proxy(route_stage)
+            candidates = []
+
+        model = "-"
+        operation = stage
+        if stage == "download":
+            operation = "下载视频、字幕、封面并刷新源元数据"
+            model = "yt-dlp"
+            input_path = _redact_endpoint(self.video.source_url)
+            output_path = str(self.output_dir)
+        elif stage == "whisper":
+            operation = "提取音频并执行语音识别"
+            model = self.config.asr.model
+            input_path = str(self._find_video_file() or self.output_dir / "original.*")
+            output_path = str(self.output_dir / "original_raw.srt")
+        elif stage == "split":
+            operation = "使用 LLM 断句并对齐时间戳"
+            model = _format_llm_context(self.config, "split")
+            input_path = str(self.output_dir / "original_raw.srt")
+            output_path = str(self.output_dir / "original_split.srt")
+        elif stage == "optimize":
+            operation = "使用 LLM 校正原文字幕"
+            model = _format_llm_context(self.config, "optimize")
+            input_path = str(self.output_dir / "original.srt")
+            output_path = str(self.output_dir / "optimized.srt")
+        elif stage == "translate":
+            operation = "使用 LLM 翻译字幕"
+            model = _format_llm_context(self.config, "translate")
+            optimized = self.output_dir / "optimized.srt"
+            input_path = str(optimized if optimized.exists() else self.output_dir / "original.srt")
+            output_path = str(self.output_dir / "translated.srt")
+        elif stage == "embed":
+            operation = "使用 FFmpeg 嵌入字幕"
+            model = f"{self.config.embedder.video_codec}/{self.config.embedder.output_container}"
+            input_path = str(self.output_dir)
+            output_path = str(self.output_dir / f"final.{self.config.embedder.output_container}")
+        elif stage == "upload":
+            operation = "上传视频、封面并同步 B 站元信息"
+            model = "biliup"
+            input_path = str(self.output_dir / f"final.{self.config.embedder.output_container}")
+            output_path = f"Bilibili season={self.config.uploader.bilibili.season_id or '-'}"
+        else:
+            input_path = str(self.output_dir)
+            output_path = str(self.output_dir)
+
+        if route == DIRECT_PROXY_SENTINEL:
+            route_text = "DIRECT"
+        elif route:
+            route_text = _redact_endpoint(route)
+        elif any(os.environ.get(name) for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+            route_text = "ENV_PROXY"
+        else:
+            route_text = "DIRECT"
+        candidates_text = ",".join(_redact_endpoint(candidate) for candidate in candidates) if candidates else route_text
+        self.logger.info(
+            "阶段上下文:\n"
+            f"  阶段={stage} | 操作={operation}\n"
+            f"  网络={route_text} | 候选={candidates_text}\n"
+            f"  配置={model}\n"
+            f"  输入={input_path}\n"
+            f"  输出={output_path}"
+        )
     
     def _progress_with_tracker(self, message: str, component_name: str = None):
         """带进度追踪的回调
@@ -122,6 +270,13 @@ class VideoProcessor:
             message: 进度消息
             component_name: 组件名称，指定后日志来源显示为该组件而非 pipeline.executor
         """
+        active_task_step = getattr(self, "_active_task_step", None)
+        if active_task_step is not None:
+            try:
+                self.db.heartbeat_task(self.video_id, active_task_step)
+            except Exception as exc:
+                # Heartbeats are liveness hints, not part of stage semantics.
+                self.logger.debug("任务心跳更新失败，忽略本次心跳: %s", exc)
         if self._progress_tracker:
             per_video_progress = self._progress_tracker.get_overall_progress()
             # 计算批次总进度：(已完成视频数 + 当前视频进度) / 总视频数
@@ -173,6 +328,8 @@ class VideoProcessor:
         if st == SourceType.YOUTUBE:
             return YouTubeDownloader(
                 proxy=self.config.get_stage_proxy("downloader"),
+                proxy_candidates=self.config.get_stage_proxy_candidates("downloader"),
+                trust_env=self.config.get_stage_proxy_for_client("downloader") != DIRECT_PROXY_SENTINEL,
                 video_format=self.config.downloader.youtube.format,
                 cookies_file=self.config.downloader.youtube.cookies_file,
                 remote_components=self.config.downloader.youtube.remote_components,
@@ -185,6 +342,11 @@ class VideoProcessor:
         elif st == SourceType.DIRECT_URL:
             return DirectURLDownloader(
                 proxy=self.config.get_stage_proxy("downloader"),
+                proxy_candidates=self.config.get_stage_proxy_candidates("downloader"),
+                trust_env=self.config.get_stage_proxy_for_client("downloader") != DIRECT_PROXY_SENTINEL,
+                lock_db_path=str(self.db.db_path),
+                download_cooldown=self.config.downloader.youtube.download_delay,
+                max_concurrent_downloads=self.config.concurrency.max_concurrent_downloads,
             )
         else:
             raise ValueError(f"不支持的视频来源类型: {st}")
@@ -458,6 +620,19 @@ class VideoProcessor:
                 self.progress_callback("所有步骤已完成")
                 return True
 
+            if self.force:
+                first_for_invalidation = min(
+                    (TaskStep(step_name) for step_name in steps),
+                    key=lambda stage: DEFAULT_STAGE_SEQUENCE.index(stage),
+                )
+                invalidated = self.db.invalidate_downstream_tasks(
+                    self.video_id, first_for_invalidation
+                )
+                if invalidated:
+                    self.progress_callback(
+                        f"强制模式：已使 {invalidated} 个下游任务失效"
+                    )
+
             # 填充不连续阶段之间的直通阶段
             steps = self._resolve_stage_gaps(steps)
 
@@ -481,6 +656,12 @@ class VideoProcessor:
                     
                     # 开始阶段追踪
                     self._progress_tracker.start_stage(step.value)
+                    try:
+                        self._log_stage_context(step)
+                    except Exception as exc:
+                        # Context is diagnostic only; malformed optional config
+                        # must never become a failed stage.
+                        self.logger.warning("阶段上下文记录失败，继续执行: %s", exc)
                     
                     # 日志提示
                     if is_passthrough:
@@ -496,6 +677,7 @@ class VideoProcessor:
                         TaskStatus.RUNNING,
                         gpu_id=self.gpu_id
                     )
+                    self._active_task_step = step
                     
                     # 正常执行阶段（直通阶段已通过 config 开关控制，内部会自行处理）
                     success = self._execute_step(step)
@@ -518,6 +700,7 @@ class VideoProcessor:
                             )
                             self._progress_tracker.complete_stage(step.value)
                             self._progress_with_tracker(f"步骤完成: {step.value}")
+                        self._active_task_step = None
                     else:
                         self.db.update_task_status(
                             self.video_id,
@@ -527,6 +710,7 @@ class VideoProcessor:
                         )
                         self.progress_callback(f"步骤失败: {step.value}")
                         all_success = False
+                        self._active_task_step = None
                         break  # 失败后停止
                 
                 except PipelineError as e:
@@ -540,6 +724,7 @@ class VideoProcessor:
                         error_message=error_msg
                     )
                     all_success = False
+                    self._active_task_step = None
                     self.logger.debug(traceback.format_exc())
                     break
                         
@@ -553,9 +738,11 @@ class VideoProcessor:
                         error_message=error_msg
                     )
                     all_success = False
+                    self._active_task_step = None
                     self.logger.debug(traceback.format_exc())
                     break
         finally:
+            self._active_task_step = None
             # 恢复被 passthrough 修改的 config（防止影响后续视频）
             self._restore_passthrough_config()
             # 恢复被自动 playlist prompt 覆写修改的 config
@@ -567,6 +754,24 @@ class VideoProcessor:
         """检查视频是否被标记为无人声（PV/纯音乐视频），供下游阶段跳过"""
         video = self.db.get_video(self.video_id)
         return bool((video.metadata or {}).get('no_speech', False))
+
+    def _set_no_speech_flag(self, value: bool) -> None:
+        """Update the no-speech marker without overwriting newer metadata.
+
+        ASR may run after another substep has written metadata (for example
+        vocal separation). Always reload and merge the current row so a stale
+        ``self.video`` snapshot cannot erase those fields.
+        """
+        video = self.db.get_video(self.video_id)
+        if video is None:
+            raise ASRError(f"视频不存在，无法更新 no_speech 标记: {self.video_id}")
+        metadata = dict(video.metadata or {})
+        if value:
+            metadata["no_speech"] = True
+        else:
+            metadata.pop("no_speech", None)
+        self.db.update_video(self.video_id, metadata=metadata)
+        self.video = self.db.get_video(self.video_id)
     
     def _is_shorts_video(self) -> bool:
         """检查视频是否属于 Shorts playlist（竖屏短视频）
@@ -654,6 +859,68 @@ class VideoProcessor:
         video_path = Path(result['video_path'])
         if not video_path.exists():
             raise DownloadError(f"下载/导入后文件不存在: {video_path}")
+
+        yt_download_config = self.config.downloader.youtube
+        min_height = int(getattr(yt_download_config, "min_height", 0) or 0)
+        result_metadata = result.get("metadata") or {}
+        available_max_height = int(result_metadata.get("available_max_height") or 0)
+        require_best_quality = bool(getattr(yt_download_config, "require_best_quality", True))
+        if self.video.source_type == SourceType.YOUTUBE and (min_height > 0 or (require_best_quality and available_max_height > 0)):
+            try:
+                import subprocess
+                height = int(subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=height", "-of", "default=nw=1:nk=1", str(video_path)],
+                    text=True, stderr=subprocess.STDOUT,
+                ).strip())
+            except Exception as exc:
+                raise DownloadError(f"无法验证下载视频分辨率: {exc}") from exc
+            if min_height > 0 and height < min_height:
+                raise DownloadError(f"下载视频分辨率过低: {height}p < 配置门槛 {min_height}p，拒绝继续处理/上传")
+            if require_best_quality and available_max_height > 0 and height < available_max_height:
+                raise DownloadError(
+                    f"下载视频未达到当前出口可见最高质量: {height}p < {available_max_height}p，"
+                    "拒绝继续处理/上传"
+                )
+
+        if self.video.source_type == SourceType.YOUTUBE:
+            expected_duration = float(result_metadata.get("duration") or 0)
+            duration_ratio = float(getattr(yt_download_config, "min_duration_ratio", 0) or 0)
+            duration_tolerance = min(float(
+                getattr(yt_download_config, "duration_tolerance_seconds", 0) or 0
+            ), expected_duration * 0.1)
+            probe_video_metadata = getattr(self.downloader, "probe_video_metadata", None)
+            if expected_duration > 0 and duration_ratio > 0 and probe_video_metadata is not None:
+                media_info = probe_video_metadata(video_path)
+                actual_duration = float((media_info or {}).get("duration") or 0)
+                if actual_duration <= 0:
+                    raise DownloadError(f"无法验证下载视频时长: {video_path}")
+                minimum_duration = expected_duration * duration_ratio
+                if (
+                    actual_duration < minimum_duration
+                    and expected_duration - actual_duration > duration_tolerance
+                ):
+                    raise DownloadError(
+                        "下载视频时长过短: "
+                        f"{actual_duration:.1f}s < 源元数据 {expected_duration:.1f}s "
+                        f"的 {duration_ratio:.0%}（允许绝对误差 {duration_tolerance:.0f}s），"
+                        "拒绝继续处理/上传"
+                    )
+
+        # Publish the validated download as the single canonical source. This
+        # prevents _find_video_file() from selecting an older original.mp4
+        # when a replacement download uses another container extension.
+        canonical_source = self.output_dir / f"original{video_path.suffix.lower()}"
+        if video_path.resolve() != canonical_source.resolve():
+            import shutil
+            staged_source = canonical_source.with_name(
+                f".{canonical_source.name}.part"
+            )
+            shutil.copy2(video_path, staged_source)
+            os.replace(staged_source, canonical_source)
+        for old_source in self.output_dir.glob("original.*"):
+            if old_source != canonical_source and old_source.is_file():
+                old_source.unlink()
         
         # 报告进度：视频下载完成 (60%)
         if self._progress_tracker:
@@ -721,7 +988,7 @@ class VideoProcessor:
                     model=si_cfg.model or self.config.llm.model,
                     api_key=si_cfg.api_key,
                     base_url=si_cfg.base_url,
-                    proxy=self.config.get_stage_proxy("scene_identify") or "",
+                    proxy=self.config.get_stage_proxy_for_client("scene_identify") or "",
                 )
                 description = metadata.get('description', '')
                 scene_info = identifier.detect_scene(title, description)
@@ -757,7 +1024,7 @@ class VideoProcessor:
             if existing_translated and not self.force:
                 self.progress_callback("复用已有的视频信息翻译结果")
                 metadata['translated'] = existing_translated
-            elif self.config.llm.is_available():
+            elif self.config.is_stage_llm_available("video_info_translate"):
                 self.progress_callback("正在翻译视频信息...")
                 try:
                     from vat.llm.video_info_translator import VideoInfoTranslator
@@ -767,7 +1034,7 @@ class VideoProcessor:
                         model=vit_cfg.model or self.config.llm.model,
                         api_key=vit_cfg.api_key,
                         base_url=vit_cfg.base_url,
-                        proxy=self.config.get_stage_proxy("video_info_translate") or "",
+                        proxy=self.config.get_stage_proxy_for_client("video_info_translate") or "",
                     )
                     description = metadata.get('description', '')
                     tags = metadata.get('tags', [])
@@ -831,12 +1098,15 @@ class VideoProcessor:
         
         try:
             import requests
-            proxy = self.config.get_stage_proxy("download") or ""
-            proxies = {"http": proxy, "https": proxy} if proxy else None
+            # Thumbnail traffic belongs to the downloader lane.  Using the
+            # non-existent "download" stage accidentally fell through to the
+            # LLM proxy chain and could send image requests through the wrong
+            # tunnel (or bypass the configured downloader proxy entirely).
+            get = _request_for_stage(self.config, "downloader")
             
             for try_url in urls_to_try:
                 try:
-                    resp = requests.get(try_url, timeout=15, proxies=proxies)
+                    resp = get(try_url, timeout=15)
                     resp.raise_for_status()
                     
                     # 统一转为 JPG 保存
@@ -898,7 +1168,12 @@ class VideoProcessor:
                 asr_data = ASRData.from_subtitle_file(manual_sub_path)
                 assert len(asr_data) > 0, "人工字幕为空"
                 asr_data.save(str(raw_srt))
-                metadata.update_substep('whisper', {'source': 'manual_subtitle'}, "original_raw.srt")
+                metadata.update_substep(
+                    'whisper',
+                    self._with_cache_input_fingerprint('whisper', {'source': 'manual_subtitle'}),
+                    "original_raw.srt",
+                )
+                self._set_no_speech_flag(False)
                 metadata.save(self.output_dir)
                 self._progress_with_tracker(f"人工字幕加载完成，共 {len(asr_data)} 个片段")
                 return True
@@ -939,6 +1214,8 @@ class VideoProcessor:
                             models_dir=self.config.storage.models_dir,
                             model_filename=vocal_sep_config.model_filename,
                             device="auto",
+                            proxy=self.config.get_stage_proxy("downloader"),
+                            trust_env=self.config.get_stage_proxy_for_client("downloader") != DIRECT_PROXY_SENTINEL,
                         )
                         
                         result = separator.separate(
@@ -967,6 +1244,7 @@ class VideoProcessor:
             whisper_config = self._extract_whisper_config()
             # 将人声分离状态加入缓存 key
             whisper_config['vocal_separation'] = use_vocal_separation
+            whisper_config = self._with_cache_input_fingerprint('whisper', whisper_config)
             
             if self._should_use_cache('whisper', whisper_config, raw_srt):
                 self._progress_with_tracker("复用 Whisper 缓存")
@@ -1006,9 +1284,7 @@ class VideoProcessor:
                 if len(asr_data) == 0:
                     self.progress_callback("⚠ ASR 输出为空（视频可能无人声，如PV/音乐视频）")
                     # 标记 metadata 供后续阶段检查
-                    video_metadata = self.video.metadata or {}
-                    video_metadata['no_speech'] = True
-                    self.db.update_video(self.video_id, metadata=video_metadata)
+                    self._set_no_speech_flag(True)
                     # 保存空 SRT 文件（让后续阶段能正常检测到文件存在）
                     raw_srt.write_text("", encoding="utf-8")
                     return True
@@ -1071,9 +1347,26 @@ class VideoProcessor:
                         for s in validated_segments
                     ]
                     asr_data = ASRData(segments=new_segments)
-                
+
+                # 后处理/崩溃过滤可能把原本非空的输出全部移除；这仍然
+                # 必须进入 no_speech 分支，否则下游会把空字幕交给 LLM。
+                if len(asr_data) == 0:
+                    self.progress_callback("⚠ ASR 后处理后无有效片段，标记为无人声")
+                    self._set_no_speech_flag(True)
+                    raw_srt.write_text("", encoding="utf-8")
+                    return True
+
                 asr_data.save(str(raw_srt))
                 metadata.update_substep('whisper', whisper_config, "original_raw.srt")
+
+            # 无论是缓存、人工字幕还是本次 ASR，都以最终有效片段为准，
+            # 清理历史 no_speech 标记，避免下游阶段永久跳过。
+            if len(asr_data) == 0:
+                self._set_no_speech_flag(True)
+                raw_srt.write_text("", encoding="utf-8")
+                return True
+            if (self.db.get_video(self.video_id).metadata or {}).get("no_speech"):
+                self._set_no_speech_flag(False)
             
             metadata.save(self.output_dir)
             # 记录 whisper 阶段使用的模型配置
@@ -1184,16 +1477,15 @@ class VideoProcessor:
                 return True
             
             split_config = self._extract_split_config()
+            split_config = self._with_cache_input_fingerprint('split', split_config)
             if self._should_use_cache('split', split_config, split_srt):
                 self.progress_callback("复用断句缓存")
                 asr_data = ASRData.from_subtitle_file(str(split_srt))
             else:
-                if not self.config.llm.is_available():
-                    self.logger.warning("LLM 配置不完整，跳过智能断句")
-                    self.progress_callback("警告: LLM 配置不完整，使用原始 ASR 输出")
-                    self.db.add_processing_note(
-                        self.video_id, "split",
-                        "LLM 配置不完整，智能断句被跳过（使用原始 ASR 输出，字幕质量可能受影响）"
+                if not self.config.is_stage_llm_available("split"):
+                    raise ASRError(
+                        "智能断句已启用但 split LLM 配置不完整；"
+                        "拒绝用原始 ASR 伪装为断句完成"
                     )
                 else:
                     # 获取场景特定的断句提示词
@@ -1250,6 +1542,8 @@ class VideoProcessor:
                             model_upgrade_chain=self.config.asr.split.model_upgrade_chain,
                             api_key=split_creds["api_key"],
                             base_url=split_creds["base_url"],
+                            proxy=self.config.get_stage_proxy_for_client("split") or "",
+                            chunk_concurrency=self.config.asr.split.chunk_concurrency,
                         )
                         asr_data = splitter.split(asr_data, progress_callback=self._make_component_progress_callback("chunked_split"))
                     else:
@@ -1356,8 +1650,8 @@ class VideoProcessor:
             optimize_model=optimize_model_override,
             optimize_api_key=optimize_api_key_override,
             optimize_base_url=optimize_base_url_override,
-            proxy=self.config.get_stage_proxy("translate") or "",
-            optimize_proxy=self.config.get_stage_proxy("optimize") or "",
+            proxy=self.config.get_stage_proxy_for_client("translate") or "",
+            optimize_proxy=self.config.get_stage_proxy_for_client("optimize") or "",
             enable_fallback=self.config.translator.llm.enable_fallback,
             progress_callback=self._make_component_progress_callback("subtitle_translator"),
         )
@@ -1505,17 +1799,27 @@ class VideoProcessor:
                 translated_data = translator.translate_subtitle(asr_data)
             
             # 保存翻译结果
-            translated_srt = self.output_dir / "translated.srt"
-            translated_data.save(str(translated_srt))
-            
-            # 同时生成 ASS 格式
+            if not len(translated_data):
+                raise TranslateError("翻译结果为空，拒绝覆盖已有字幕")
+
+            # Validate both before publishing. Publish SRT first so an
+            # interrupted ASS replace leaves it older and Embed regenerates it.
             from vat.asr.subtitle import get_subtitle_style
             style_str = get_subtitle_style(
                 self.config.embedder.subtitle_style,
                 style_dir=self.config.storage.subtitle_style_dir
             )
-            translated_ass = self.output_dir / "translated.ass"
-            translated_data.save(str(translated_ass), ass_style=style_str)
+            with tempfile.TemporaryDirectory(prefix=".translate-", dir=self.output_dir) as staging:
+                staged_srt = Path(staging) / "translated.srt"
+                staged_ass = Path(staging) / "translated.ass"
+                translated_data.save(str(staged_srt))
+                translated_data.save(str(staged_ass), ass_style=style_str)
+                if len(ASRData.from_subtitle_file(str(staged_srt))) != len(translated_data):
+                    raise TranslateError("翻译 SRT 输出解析校验失败")
+                if not len(ASRData.from_subtitle_file(str(staged_ass))):
+                    raise TranslateError("翻译 ASS 输出解析校验失败")
+                os.replace(staged_srt, self.output_dir / "translated.srt")
+                os.replace(staged_ass, self.output_dir / "translated.ass")
             
             # 记录 translate 阶段使用的模型配置
             self._save_stage_model_info('translate', self._collect_translate_stage_info())
@@ -1683,7 +1987,7 @@ class VideoProcessor:
             model_upgrade_chain=self.config.asr.split.model_upgrade_chain,
             api_key=split_creds["api_key"],
             base_url=split_creds["base_url"],
-            proxy=self.config.get_stage_proxy("split") or "",
+            proxy=self.config.get_stage_proxy_for_client("split") or "",
         )
         
         if not has_speakers:
@@ -1733,14 +2037,23 @@ class VideoProcessor:
         # 无人声视频跳过嵌入
         if self._is_no_speech():
             self.progress_callback("无人声视频，跳过字幕嵌入")
-            # 直接复制原视频作为 final.mp4
+            # 直接复制原视频作为最终产物；容器必须遵循配置，不能把
+            # Matroska/WebM 内容伪装成 final.mp4。
             video_file = self._find_video_file()
-            if video_file:
-                import shutil
-                final_video = self.output_dir / "final.mp4"
-                if not final_video.exists():
-                    shutil.copy2(video_file, final_video)
-                    self.progress_callback(f"已复制原视频为 {final_video.name}")
+            if not video_file or not video_file.exists():
+                raise EmbedError("无人声视频缺少原始视频文件，无法生成最终产物")
+
+            import shutil
+            final_video = self.output_dir / f"final.{self.config.embedder.output_container}"
+            if self.force or not final_video.exists():
+                partial_video = final_video.with_name(final_video.name + ".part")
+                try:
+                    shutil.copy2(video_file, partial_video)
+                    os.replace(partial_video, final_video)
+                except Exception as exc:
+                    partial_video.unlink(missing_ok=True)
+                    raise EmbedError(f"无人声视频复制失败: {exc}") from exc
+                self.progress_callback(f"已复制原视频为 {final_video.name}")
             return True
         
         # 查找视频和字幕文件
@@ -1785,51 +2098,53 @@ class VideoProcessor:
         embed_mode = self.config.embedder.embed_mode
         container = self.config.embedder.output_container
         self.progress_callback(f"嵌入模式: {embed_mode} (容器: {container})")
-        
+        final_video = self.output_dir / f"final.{container}"
+        staged_video = final_video.with_name(
+            f".{final_video.stem}.embed.part{final_video.suffix}"
+        )
+        staged_video.unlink(missing_ok=True)
+
+        def publish_embedded_video() -> None:
+            if not staged_video.exists() or staged_video.stat().st_size <= 0:
+                raise EmbedError("嵌字幕输出文件为空或不存在，拒绝发布")
+            os.replace(staged_video, final_video)
+
         try:
-            # 确定输出文件名
-            final_video = self.output_dir / f"final.{container}"
-            
             # 软字幕嵌入
             if embed_mode == "soft":
-                self.progress_callback(f"使用软字幕 (快速，保持原画质)")
+                self.progress_callback("使用软字幕 (快速，保持原画质)")
                 success = self.ffmpeg.embed_subtitle_soft(
                     video_path=video_file,
                     subtitle_path=subtitle_file,
-                    output_path=final_video,
+                    output_path=staged_video,
                     subtitle_language='chi',
                     subtitle_title='中文'
                 )
                 if success:
+                    publish_embedded_video()
                     self.progress_callback(f"软字幕嵌入完成: {final_video}")
                     return True
-                else:
-                    raise EmbedError("软字幕嵌入失败")
-            
+                raise EmbedError("软字幕嵌入失败或输出文件为空")
+
             # 硬字幕嵌入（统一使用 FFmpegWrapper）
             codec_display = "H.265 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec in ['libx265', 'hevc'] else \
                            "AV1 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec == 'av1' else \
                            "H.264 GPU" if self.config.embedder.use_gpu else \
                            self.config.embedder.video_codec
-            
             self.progress_callback(f"使用硬字幕 (编码器: {codec_display})")
-            
-            # 统一使用 FFmpegWrapper，支持 ASS 和 SRT
-            # 如果是 ASS 格式，传递样式参数以重新应用样式（根据视频分辨率缩放）
+
             subtitle_style = None
             style_dir = None
             if subtitle_file.suffix.lower() == '.ass':
                 subtitle_style = self.config.embedder.subtitle_style
                 style_dir = self.config.storage.subtitle_style_dir
-            
-            # 构建 gpu_device 参数
+
             gpu_device = "auto"
             if hasattr(self, 'gpu_id') and self.gpu_id is not None:
                 gpu_device = f"cuda:{self.gpu_id}"
-            
+
             def embed_progress_callback(progress_str, message):
                 """嵌入进度回调，集成到进度追踪器"""
-                # progress_str 格式: "5%" 或 "5% | 耗时: 00:01 | 预计剩余: 00:10"
                 try:
                     percent_str = progress_str.split('%')[0].strip()
                     percent = float(percent_str)
@@ -1838,11 +2153,12 @@ class VideoProcessor:
                 except (ValueError, IndexError):
                     pass
                 self._progress_with_tracker(f"{message}: {progress_str}", component_name="ffmpeg_wrapper")
-            
+
+            # Independent NVENC chunks reset encoder state and are not pixel-identical.
             success = self.ffmpeg.embed_subtitle_hard(
                 video_path=video_file,
                 subtitle_path=subtitle_file,
-                output_path=final_video,
+                output_path=staged_video,
                 video_codec=self.config.embedder.video_codec,
                 audio_codec=self.config.embedder.audio_codec,
                 crf=self.config.embedder.crf,
@@ -1854,16 +2170,15 @@ class VideoProcessor:
                 style_dir=style_dir,
                 max_nvenc_sessions=self.config.embedder.max_nvenc_sessions_per_gpu
             )
-            
+
             if success:
-                if not final_video.exists():
-                    raise EmbedError("硬字幕生成成功但找不到输出文件")
+                publish_embedded_video()
                 self.progress_callback(f"硬字幕嵌入完成: {final_video}")
                 return True
-            else:
-                raise EmbedError("硬字幕嵌入失败")
-                
+            raise EmbedError("硬字幕嵌入失败")
+
         except Exception as e:
+            staged_video.unlink(missing_ok=True)
             error_msg = f"字幕嵌入失败: {e}"
             self.progress_callback(error_msg)
             raise EmbedError(error_msg, original_error=e)
@@ -1880,11 +2195,17 @@ class VideoProcessor:
         #  stage_models、translated 等）
         self.video = self.db.get_video(self.video_id)
         
-        # 查找最终视频文件
-        final_video = self.output_dir / "final.mp4"
+        # Prefer the container configured for the current embed stage.  A
+        # stale final.mp4 from an earlier configuration must not win over a
+        # freshly generated final.mkv/webm; other extensions remain a legacy
+        # compatibility fallback when the configured artifact is absent.
+        configured_ext = str(self.config.embedder.output_container or "mp4").lstrip(".")
+        candidate_extensions = [configured_ext] + [
+            ext for ext in ("mp4", "mkv", "webm") if ext != configured_ext
+        ]
+        final_video = self.output_dir / f"final.{configured_ext}"
         if not final_video.exists():
-            # 尝试查找其他格式
-            for ext in ['mp4', 'mkv', 'webm']:
+            for ext in candidate_extensions[1:]:
                 candidate = self.output_dir / f"final.{ext}"
                 if candidate.exists():
                     final_video = candidate
@@ -1902,7 +2223,7 @@ class VideoProcessor:
         
         # 上传配置统一从 self.config.uploader.bilibili 获取
         # （Config 加载阶段已合并 default.yaml 连接设置 + upload.yaml 内容设置）
-        from vat.uploaders.template import render_upload_metadata
+        from vat.uploaders.template import render_upload_metadata, validate_upload_metadata
         
         bilibili_config = self.config.uploader.bilibili
         
@@ -1912,6 +2233,7 @@ class VideoProcessor:
             'description': bilibili_config.templates.description,
             'custom_vars': bilibili_config.templates.custom_vars,
         }
+
         
         # 获取播放列表信息
         # 优先使用显式传入的 playlist_id（发起任务的 playlist），
@@ -1953,6 +2275,10 @@ class VideoProcessor:
         
         # 使用模板渲染上传元数据
         rendered = render_upload_metadata(self.video, templates, playlist_info)
+        try:
+            validate_upload_metadata(rendered, templates, self.video.id)
+        except ValueError as exc:
+            raise UploadError(str(exc)) from exc
         title = rendered['title']
         description = rendered['description']
         
@@ -1963,6 +2289,33 @@ class VideoProcessor:
                 f"渲染后的标题过短或为空: '{title}'，可能是翻译结果缺失。"
                 f"请检查视频 {self.video.id} 的 metadata['translated'] 是否存在。"
             )
+
+        final_stat = final_video.stat()
+        upload_ops = dict((self.video.metadata or {}).get("bilibili_ops") or {})
+        upload_op = dict(upload_ops.get("upload") or {})
+        same_upload_input = (
+            upload_op.get("final_path") == str(final_video)
+            and upload_op.get("final_size") == final_stat.st_size
+            and upload_op.get("final_mtime_ns") == final_stat.st_mtime_ns
+        )
+        if same_upload_input and upload_op.get("state") in {"pending", "ambiguous"}:
+            raise UploadError(
+                "上一次 B 站投稿可能已提交但本地状态未确认，已阻止重复投稿；"
+                "请先执行 upload sync 或人工核对远端稿件。"
+            )
+        upload_ops["upload"] = {
+            "state": "pending",
+            "final_path": str(final_video),
+            "final_size": final_stat.st_size,
+            "final_mtime_ns": final_stat.st_mtime_ns,
+            "title": title,
+            "source": self.video.source_url,
+            "started_at": datetime.now().isoformat(),
+        }
+        self.db.update_video(
+            self.video.id,
+            metadata={**(self.video.metadata or {}), "bilibili_ops": upload_ops},
+        )
         
         # 获取翻译信息中的标签和分区
         metadata = self.video.metadata or {}
@@ -1997,6 +2350,14 @@ class VideoProcessor:
         # 处理封面
         cover_path = None
         temp_cover_file = None  # 用于清理临时下载的封面
+
+        def _cleanup_temp_cover_file() -> None:
+            """Remove a downloaded temporary cover on every upload exit path."""
+            if temp_cover_file:
+                try:
+                    Path(temp_cover_file.name).unlink(missing_ok=True)
+                except OSError as e:
+                    self.logger.warning(f"清理临时封面失败: {temp_cover_file}: {e}")
         
         if bilibili_config.auto_cover:
             # 1. 先查找本地封面文件
@@ -2017,9 +2378,8 @@ class VideoProcessor:
                         import tempfile
                         
                         self.progress_callback("下载封面图片...")
-                        proxy_url = self.config.get_stage_proxy('downloader')
-                        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-                        resp = requests.get(thumbnail_url, timeout=30, proxies=proxies)
+                        get = _request_for_stage(self.config, "downloader")
+                        resp = get(thumbnail_url, timeout=30)
                         resp.raise_for_status()
                         
                         # 统一转为 JPG 保存到临时文件
@@ -2055,6 +2415,7 @@ class VideoProcessor:
                 lock_db_path=str(self.db.db_path),
                 upload_interval=self.config.uploader.bilibili.upload_interval,
                 max_concurrent_uploads=self.config.concurrency.max_concurrent_uploads,
+                proxy=self.config.get_stage_proxy_for_client("uploader"),
             )
 
             result = uploader.upload(
@@ -2069,15 +2430,17 @@ class VideoProcessor:
                 dtime=self._upload_dtime,
             )
             
-            # 清理临时封面文件
-            if temp_cover_file:
-                try:
-                    import os
-                    os.unlink(temp_cover_file.name)
-                except Exception:
-                    pass
+            # 正常返回时尽早清理；异常路径由下面的 except 兜底。
+            _cleanup_temp_cover_file()
             
             if not result.success:
+                upload_ops["upload"]["state"] = (
+                    "ambiguous" if any(token in (result.error or "").lower()
+                                       for token in ("timeout", "timed out", "reset", "eof", "ssl"))
+                    else "failed"
+                )
+                upload_ops["upload"]["last_error"] = result.error or "上传失败"
+                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
                 raise UploadError(f"上传失败: {result.error}")
             
             self.progress_callback(f"上传成功! BV号: {result.bvid}")
@@ -2088,6 +2451,12 @@ class VideoProcessor:
             updated_metadata['bilibili_aid'] = result.aid or 0
             updated_metadata['bilibili_url'] = f"https://www.bilibili.com/video/{result.bvid}"
             updated_metadata['uploaded_at'] = datetime.now().isoformat()
+            upload_ops["upload"].update({
+                "state": "verified",
+                "bvid": result.bvid,
+                "aid": result.aid or 0,
+            })
+            updated_metadata["bilibili_ops"] = upload_ops
             
             # 确定目标合集ID：per-playlist 配置优先，回退到全局配置
             effective_season_id = None
@@ -2124,8 +2493,17 @@ class VideoProcessor:
             return True
                 
         except UploadError:
+            if 'upload_ops' in locals() and upload_ops.get("upload", {}).get("state") == "pending":
+                upload_ops["upload"]["state"] = "failed"
+                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
+            _cleanup_temp_cover_file()
             raise  # 直接向上传播
         except Exception as e:
+            if 'upload_ops' in locals() and upload_ops.get("upload", {}).get("state") == "pending":
+                upload_ops["upload"]["state"] = "ambiguous"
+                upload_ops["upload"]["last_error"] = str(e)
+                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
+            _cleanup_temp_cover_file()
             error_msg = f"上传异常: {e}"
             self.progress_callback(error_msg)
             self.logger.debug(traceback.format_exc())
@@ -2158,6 +2536,24 @@ class VideoProcessor:
             return False
         
         return True
+
+    def _with_cache_input_fingerprint(self, substep_name: str, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Bind a stage cache to its current upstream artifact."""
+        snapshot = dict(config)
+        if substep_name == 'whisper':
+            source = self._find_video_file()
+        elif substep_name == 'split':
+            source = self.output_dir / 'original_raw.srt'
+        else:
+            source = None
+        if source is not None and source.exists():
+            stat = source.stat()
+            snapshot['_input_fingerprint'] = {
+                'path': str(source),
+                'size': stat.st_size,
+                'mtime_ns': stat.st_mtime_ns,
+            }
+        return snapshot
     
     def _save_stage_model_info(self, stage: str, model_info: Dict[str, Any]) -> None:
         """将阶段的模型/配置信息写入 metadata['stage_models']
@@ -2204,6 +2600,7 @@ class VideoProcessor:
             'mode': split_cfg.mode,
             'max_words_cjk': split_cfg.max_words_cjk,
             'enable_chunking': split_cfg.enable_chunking,
+            'chunk_concurrency': split_cfg.chunk_concurrency,
         }
     
     def _collect_optimize_stage_info(self) -> Dict[str, Any]:
@@ -2242,7 +2639,8 @@ class VideoProcessor:
             'mode': self.config.asr.split.mode,
             'max_words_cjk': self.config.asr.split.max_words_cjk,
             'max_words_english': self.config.asr.split.max_words_english,
-            'model': self.config.asr.split.model,
+            'model': self.config.get_stage_llm_credentials('split')['model'],
+            'chunk_concurrency': self.config.asr.split.chunk_concurrency,
         }
         return config_dict
     

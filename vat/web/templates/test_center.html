@@ -27,6 +27,9 @@
         <button type="button" class="filter-tag rounded-full px-4 py-2 bg-gray-200 text-gray-700"
                 :class="activeTab === 'env' ? 'bg-gray-800 text-white active' : ''"
                 @click="activeTab = 'env'">环境检测</button>
+        <button type="button" class="filter-tag rounded-full px-4 py-2 bg-gray-200 text-gray-700"
+                :class="activeTab === 'network' ? 'bg-gray-800 text-white active' : ''"
+                @click="activeTab = 'network'">网络检测</button>
     </div>
 
     <section x-show="activeTab === 'llm'" x-cloak class="space-y-4">
@@ -658,6 +661,126 @@
         </div>
     </section>
 
+    <section x-show="activeTab === 'network'" x-cloak class="space-y-4">
+        <div class="bg-white rounded-2xl shadow p-6 space-y-4">
+            <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                <div>
+                    <h2 class="text-lg font-semibold text-gray-900">网络检测</h2>
+                    <p class="text-sm text-gray-500 mt-1">按实际阶段代理检查 YouTube、Hugging Face、翻译接口和 Bilibili；代理失败时额外报告直连回退结果。</p>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                    <button class="px-4 py-2 bg-blue-600 text-white rounded-lg disabled:opacity-50"
+                            :disabled="networkLoading || networkSaving"
+                            @click="runAllNetworkChecks()">
+                        <span x-show="!networkLoading">测试全部网络</span>
+                        <span x-show="networkLoading">测试中...</span>
+                    </button>
+                </div>
+            </div>
+            <div class="border-y py-4 space-y-3">
+                <div class="text-sm font-medium text-sky-900">选择要测试的网络</div>
+                <div class="flex flex-col md:flex-row gap-2 md:items-center">
+                    <select class="flex-1 border rounded-lg px-3 py-2 text-sm bg-white"
+                            aria-label="网络测试目标" x-model="networkSelectedTargetId"
+                            :disabled="networkLoading || networkSaving"
+                            @change="networkSelectedStage = selectedNetworkTarget()?.stage || 'downloader'; selectNetworkRoute()">
+                        <option value="">请选择常用目标</option>
+                        <template x-for="target in networkTargets" :key="target.id">
+                            <option :value="target.id" x-text="target.label"></option>
+                        </template>
+                    </select>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <label class="block text-sm text-gray-700">业务阶段
+                        <select class="mt-1 w-full min-w-0 border rounded-lg px-3 py-2 bg-white"
+                                aria-label="网络业务阶段" x-model="networkSelectedStage" @change="selectNetworkStage()"
+                                :disabled="networkLoading || networkSaving">
+                            <template x-for="stage in networkStages" :key="stage.stage">
+                                <option :value="stage.stage" x-text="stage.label"></option>
+                            </template>
+                        </select>
+                    </label>
+                    <label class="block text-sm text-gray-700">主出口
+                        <select class="mt-1 w-full min-w-0 border rounded-lg px-3 py-2 bg-white"
+                                aria-label="网络主出口" x-model="networkSelectedRouteId" :disabled="networkLoading || networkSaving">
+                            <template x-for="option in networkRouteOptions" :key="option.id">
+                                <option :value="option.id" x-text="option.label"></option>
+                            </template>
+                        </select>
+                    </label>
+                </div>
+                <div class="text-sm text-gray-600 break-all" x-text="'当前：' + savedNetworkRouteLabel()"></div>
+                <div class="text-sm text-gray-600" x-show="networkRouteChanged() && networkSelectedRouteId === 'inherit'">将清除本阶段的专属出口和备用，改用上级 / 全局配置。</div>
+                <div class="text-sm text-gray-600" x-show="networkRouteChanged() && networkSelectedRouteId === 'direct'">将直接连接目标，不使用环境代理或备用出口。</div>
+                <div class="text-sm text-gray-600" x-show="networkRouteChanged() && !['inherit', 'direct'].includes(networkSelectedRouteId)">将更换主出口；下载已有的备用出口保留。</div>
+                <div class="flex flex-wrap gap-2">
+                    <button class="px-4 py-2 border rounded-lg disabled:opacity-50"
+                            :disabled="networkLoading || networkSaving || !networkRouteChanged()"
+                            @click="saveNetworkRoute()">保存出口</button>
+                    <button class="px-4 py-2 bg-emerald-600 text-white rounded-lg disabled:opacity-50"
+                            :disabled="networkLoading || networkSaving || !networkSelectedTargetId || !networkStages.length"
+                            @click="runSelectedNetworkCheck()"
+                            x-text="networkRouteChanged() ? '保存并测试' : '测试所选目标'"></button>
+                    <button class="px-3 py-2 text-gray-600 disabled:opacity-50" :disabled="networkLoading || networkSaving"
+                            @click="loadNetworkRoutes()">刷新出口</button>
+                </div>
+                <div class="text-sm text-emerald-700 break-all" x-show="networkSaveMessage" x-text="networkSaveMessage"></div>
+            </div>
+            <details class="rounded-xl border p-4">
+                <summary class="cursor-pointer text-sm font-medium text-gray-900">高级：测试自定义地址</summary>
+                <div class="mt-3 flex flex-col md:flex-row gap-2">
+                    <input class="flex-1 border rounded-lg px-3 py-2 text-sm" x-model="networkCustomUrl"
+                           placeholder="填写完整的 HTTP(S) 地址，例如 https://example.com/health">
+                    <select class="w-full md:w-52 border rounded-lg px-3 py-2 text-sm bg-white" x-model="networkCustomStage">
+                        <option value="">选择使用的阶段</option>
+                        <option value="downloader">下载 / YouTube</option>
+                        <option value="translate">翻译 LLM</option>
+                        <option value="uploader">Bilibili 上传</option>
+                    </select>
+                    <button class="px-4 py-2 bg-gray-800 text-white rounded-lg disabled:opacity-50"
+                            :disabled="networkLoading || networkSaving || !networkCustomUrl"
+                            @click="runCustomNetworkCheck()">测试自定义地址</button>
+                </div>
+            </details>
+            <div class="overflow-x-auto border rounded-2xl">
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-gray-50"><tr>
+                        <th class="px-4 py-3 text-left text-xs text-gray-500">目标</th>
+                        <th class="px-4 py-3 text-left text-xs text-gray-500">阶段 / 路由</th>
+                        <th class="px-4 py-3 text-left text-xs text-gray-500">结果</th>
+                        <th class="px-4 py-3 text-left text-xs text-gray-500">候选出口</th>
+                        <th class="px-4 py-3 text-left text-xs text-gray-500">诊断</th>
+                    </tr></thead>
+                    <tbody class="divide-y divide-gray-100 bg-white">
+                        <template x-for="item in networkResults" :key="item.target_id">
+                            <tr>
+                                <td class="px-4 py-3 align-top"><div class="font-medium" x-text="item.label || item.target_id"></div><div class="text-xs text-gray-500 break-all" x-text="item.url || '-' "></div></td>
+                                <td class="px-4 py-3 align-top text-sm"><div x-text="item.stage || '-' "></div><div class="font-mono text-xs" x-text="item.route + (item.proxy ? ': ' + item.proxy : '')"></div></td>
+                                <td class="px-4 py-3 align-top"><span class="inline-flex rounded-full px-2 py-1 text-xs" :class="statusBadgeClass(item)" x-text="item.ok ? ('可用 ' + (item.effective?.status_code || '')) : (item.effective?.reachable ? ('可达但被拒绝 ' + (item.effective?.status_code || '')) : '失败')"></span><div class="text-xs text-gray-500 mt-1" x-text="formatDurationMs(item.effective?.duration_ms)"></div></td>
+                                <td class="px-4 py-3 align-top text-xs text-gray-700">
+                                    <template x-for="attempt in (item.proxy_attempts || [])" :key="attempt.proxy + ':' + attempt.duration_ms">
+                                        <div class="flex items-center gap-2">
+                                            <span class="font-mono break-all" x-text="attempt.proxy || '(无)' "></span>
+                                            <span class="inline-flex rounded-full px-1.5 py-0.5"
+                                                  :class="attempt.ok ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'"
+                                                  x-text="attempt.ok ? '成功' : (attempt.status_code || '失败')"></span>
+                                        </div>
+                                    </template>
+                                    <div x-show="item.direct_fallback" class="mt-1 text-gray-500">
+                                        直连：<span x-text="item.direct_fallback?.ok ? '成功' : (item.direct_fallback?.status_code || '失败')"></span>
+                                    </div>
+                                </td>
+                                <td class="px-4 py-3 align-top text-sm" x-text="item.diagnosis || item.error?.message || '-' "></td>
+                            </tr>
+                        </template>
+                        <tr x-show="!networkResults.length"><td colspan="5" class="px-4 py-8 text-center text-gray-500">尚未运行网络检测</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <details class="rounded-2xl border p-4" x-show="networkResultPayload"><summary class="cursor-pointer font-medium">查看原始网络结果</summary><pre class="mt-4 bg-gray-900 text-gray-100 rounded-xl p-4 overflow-x-auto text-sm whitespace-pre-wrap" x-text="formatJson(networkResultPayload)"></pre></details>
+        </div>
+    </section>
+
     <section x-show="activeTab === 'env'" x-cloak class="space-y-4">
         <div class="bg-white rounded-2xl shadow p-6 space-y-4">
             <div class="flex flex-col gap-3 xl:flex-row xl:items-start xl:justify-between">
@@ -812,10 +935,25 @@ function testCenterPage() {
         environmentLoading: '',
         videoProbePath: '',
         videoProbeId: '',
+        networkLoading: false,
+        networkResults: [],
+        networkResultPayload: null,
+        networkTargets: [],
+        networkSelectedTargetId: '',
+        networkCustomUrl: '',
+        networkCustomStage: '',
+        networkStages: [],
+        networkRouteOptions: [],
+        networkSelectedStage: 'downloader',
+        networkSelectedRouteId: 'inherit',
+        networkSaving: false,
+        networkSaveMessage: '',
 
         async init() {
             await Promise.all([
                 this.loadLlmTargets(),
+                this.loadNetworkTargets(),
+                this.loadNetworkRoutes(),
                 this.loadConfigState(),
                 this.loadUploadConfigState(),
             ]);
@@ -845,13 +983,19 @@ function testCenterPage() {
         },
 
         async waitForTestJob(jobId) {
-            while (true) {
+            const deadline = Date.now() + 10 * 60 * 1000;
+            while (Date.now() < deadline) {
                 const jobState = await this.fetchJson(`/api/test-center/jobs/${jobId}`);
                 if (['completed', 'failed', 'cancelled'].includes(jobState.status)) {
                     return jobState;
                 }
                 await this.sleep(1000);
             }
+            return {
+                status: 'failed',
+                message: '测试任务超过 10 分钟未结束，请检查后台任务状态。',
+                result: {ok: false, error: '测试任务超时'},
+            };
         },
 
         formatJson(value) {
@@ -902,6 +1046,77 @@ function testCenterPage() {
         async loadLlmTargets() {
             const data = await this.fetchJson('/api/test-center/llm/targets');
             this.llmTargets = data.targets || [];
+        },
+
+        async loadNetworkTargets() {
+            const data = await this.fetchJson('/api/test-center/network/targets');
+            this.networkTargets = data.targets || [];
+            if (!this.networkSelectedTargetId && this.networkTargets.length) {
+                this.networkSelectedTargetId = this.networkTargets[0].id;
+            }
+        },
+
+        selectedNetworkTarget() {
+            return this.networkTargets.find(item => item.id === this.networkSelectedTargetId) || null;
+        },
+
+        async loadNetworkRoutes() {
+            try {
+                const data = await this.fetchJson('/api/test-center/network/routes');
+                this.networkStages = data.stages || [];
+                this.networkRouteOptions = data.options || [];
+                this.selectNetworkRoute();
+            } catch (error) {
+                showToast(error.message, 'error');
+            }
+        },
+
+        selectedNetworkStage() {
+            return this.networkStages.find(item => item.stage === this.networkSelectedStage) || null;
+        },
+
+        selectNetworkRoute() {
+            this.networkSelectedRouteId = this.selectedNetworkStage()?.route_id || 'inherit';
+            this.networkSaveMessage = '';
+        },
+
+        selectNetworkStage() {
+            if (this.networkSelectedStage === 'uploader') this.networkSelectedTargetId = 'bilibili';
+            else if (this.networkSelectedStage !== 'downloader') this.networkSelectedTargetId = 'translate';
+            else if (!['youtube', 'huggingface'].includes(this.networkSelectedTargetId)) this.networkSelectedTargetId = 'youtube';
+            this.selectNetworkRoute();
+        },
+
+        networkRouteChanged() {
+            return !!this.selectedNetworkStage() && this.networkSelectedRouteId !== this.selectedNetworkStage().route_id;
+        },
+
+        savedNetworkRouteLabel() {
+            const stage = this.selectedNetworkStage();
+            if (!stage) return '加载中';
+            if (stage.proxy_candidates.length) return stage.proxy_candidates.join(' → ');
+            return stage.effective_route === 'direct' ? '直连（忽略环境代理）' : '继承机器环境（未设置时直连）';
+        },
+
+        async saveNetworkRoute() {
+            this.networkSaving = true;
+            try {
+                const result = await this.fetchJson('/api/test-center/network/routes', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({stage: this.networkSelectedStage, route_id: this.networkSelectedRouteId}),
+                });
+                this.networkStages = result.routes.stages;
+                this.networkRouteOptions = result.routes.options;
+                this.networkSelectedRouteId = this.selectedNetworkStage().route_id;
+                this.networkSaveMessage = '已保存：' + this.savedNetworkRouteLabel();
+                await this.loadConfigState();
+                return true;
+            } catch (error) {
+                showToast(error.message, 'error');
+                return false;
+            } finally {
+                this.networkSaving = false;
+            }
         },
 
         async runLlmTarget(targetId) {
@@ -1309,6 +1524,62 @@ function testCenterPage() {
                 showToast(error.message, 'error');
             } finally {
                 this.environmentLoading = '';
+            }
+        },
+
+        async runAllNetworkChecks() {
+            this.networkLoading = true;
+            try {
+                const submission = await this.fetchJson('/api/test-center/network/run-all', {method: 'POST'});
+                const jobState = await this.waitForTestJob(submission.job_id);
+                this.networkResultPayload = this.normalizeJobResult(jobState, '网络检测任务失败');
+                this.networkResults = this.networkResultPayload.results || [];
+                showToast(`网络检测完成：成功 ${this.networkResultPayload.summary?.success || 0}，失败 ${this.networkResultPayload.summary?.failed || 0}`, (this.networkResultPayload.summary?.failed || 0) ? 'warning' : 'success');
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                this.networkLoading = false;
+            }
+        },
+
+        async runSelectedNetworkCheck() {
+            const target = this.selectedNetworkTarget();
+            if (!target) return;
+            this.networkLoading = true;
+            try {
+                if (this.networkRouteChanged() && !await this.saveNetworkRoute()) return;
+                const submission = await this.fetchJson('/api/test-center/network/run', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({target_id: target.id, stage: this.networkSelectedStage}),
+                });
+                const jobState = await this.waitForTestJob(submission.job_id);
+                const result = this.normalizeJobResult(jobState, '网络目标检测任务失败');
+                this.networkResultPayload = result;
+                this.networkResults = [result];
+                showToast(result.ok ? `网络可用：${target.label}` : `网络失败：${target.label}`, result.ok ? 'success' : 'warning');
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                this.networkLoading = false;
+            }
+        },
+
+        async runCustomNetworkCheck() {
+            this.networkLoading = true;
+            try {
+                const submission = await this.fetchJson('/api/test-center/network/run', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({url: this.networkCustomUrl, stage: this.networkCustomStage}),
+                });
+                const jobState = await this.waitForTestJob(submission.job_id);
+                const result = this.normalizeJobResult(jobState, '网络地址检测任务失败');
+                this.networkResultPayload = result;
+                this.networkResults = [result];
+                showToast(result.ok ? '网络地址可用' : '网络地址不可用', result.ok ? 'success' : 'warning');
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                this.networkLoading = false;
             }
         },
 

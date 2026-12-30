@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}VAT Manager{% endblock %}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <link rel="stylesheet" href="/static/vendor/tailwind-3.4.17.min.css">
+    <script defer src="/static/vendor/alpine-3.14.9.min.js"></script>
     <style>
         .status-completed { background-color: #10b981; }
         .status-running { background-color: #3b82f6; animation: pulse 2s infinite; }
@@ -37,14 +37,17 @@
         /* 筛选标签 */
         .filter-tag { transition: all 0.15s; }
         .filter-tag.active { font-weight: 600; }
+        .navigation-layout { flex-wrap: wrap; gap: 12px; }
+        .navigation-links { flex-wrap: wrap; gap: 8px 24px; }
+        .navigation-links a { white-space: nowrap; }
     </style>
 </head>
 <body class="bg-gray-100 min-h-screen">
     <nav class="bg-white shadow-sm border-b">
         <div class="max-w-7xl mx-auto px-4 py-3">
-            <div class="flex items-center justify-between">
+            <div class="navigation-layout flex items-center justify-between">
                 <a href="/" class="text-xl font-bold text-gray-800">🎬 VAT Manager</a>
-                <div class="flex items-center space-x-6">
+                <div class="navigation-links flex items-center">
                     <a href="/" class="text-gray-600 hover:text-gray-900 {% if request.url.path == '/' %}font-semibold text-blue-600{% endif %}">
                         📹 视频
                     </a>

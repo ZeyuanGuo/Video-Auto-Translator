@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from vat.services.playlist_service import PlaylistService
-from vat.models import TaskStep
+from vat.models import TaskStep, TaskStatus
 from vat.uploaders.template import render_upload_metadata
 from vat.utils.logger import setup_logger
 
@@ -383,6 +383,13 @@ def resync_video_info(
         }
 
     rendered = render_upload_metadata(video, templates, playlist_info)
+    try:
+        from vat.uploaders.template import validate_upload_metadata
+        validate_upload_metadata(rendered, templates, video.id)
+    except ValueError as exc:
+        result['message'] = str(exc)
+        _cb(result['message'])
+        return result
     new_title = rendered['title'][:80]
     new_desc = rendered['description'][:2000]
 
@@ -520,6 +527,24 @@ def replace_video_with_recovery(
 
     new_video = Path(new_video_path)
     new_video_stat = new_video.stat() if new_video.exists() else None
+    existing_video = db.get_video(video_id)
+    existing_op = ((existing_video.metadata or {}).get("bilibili_ops") or {}).get("replace_video") or {}
+    same_input = bool(
+        new_video_stat
+        and existing_op.get("new_video_path") == str(new_video)
+        and existing_op.get("new_video_size") == new_video_stat.st_size
+        and existing_op.get("new_video_mtime_ns") == new_video_stat.st_mtime_ns
+    )
+    if same_input and existing_op.get("state") == "verified":
+        # replace_video 是上传阶段的另一条成功路径；保持任务表与远端稿件状态一致。
+        db.update_task_status(video_id, TaskStep.UPLOAD, TaskStatus.COMPLETED)
+        return {"success": True, "message": "替换已完成（复用已验证状态）"}
+    reusable_filename = (
+        existing_op.get("uploaded_filename")
+        if same_input and existing_op.get("uploaded_filename")
+        and existing_op.get("state") in {"file_uploaded", "failed"}
+        else None
+    )
     _update_bilibili_op_state(
         db,
         video_id,
@@ -542,6 +567,17 @@ def replace_video_with_recovery(
         )
         result["message"] = "无法加载稿件上下文"
         return result
+    if len(context.get("old_videos") or []) != 1:
+        message = "替换流程暂不支持多分P稿件，拒绝覆盖原分P结构"
+        _update_bilibili_op_state(
+            db,
+            video_id,
+            "replace_video",
+            state="failed",
+            last_error=message,
+        )
+        result["message"] = message
+        return result
 
     _update_bilibili_op_state(
         db,
@@ -550,7 +586,9 @@ def replace_video_with_recovery(
         state="archive_loaded",
     )
 
-    new_filename = uploader._upload_replacement_file(new_video, context["old_videos"][0])
+    new_filename = reusable_filename or uploader._upload_replacement_file(
+        new_video, context["old_videos"][0]
+    )
     if not new_filename:
         _update_bilibili_op_state(
             db,
@@ -602,6 +640,8 @@ def replace_video_with_recovery(
         last_successful_state="edit_applied",
         uploaded_filename=new_filename,
     )
+    # 替换并验证成功即满足上传阶段，即使该视频此前只跑到 embed。
+    db.update_task_status(video_id, TaskStep.UPLOAD, TaskStatus.COMPLETED)
     result["success"] = True
     result["message"] = "替换完成"
     return result

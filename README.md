@@ -422,7 +422,7 @@ data/videos/<VIDEO_ID>/
 ├── optimized.srt         # 优化后的原文字幕
 ├── translated.srt        # 翻译后的字幕
 ├── translated.ass        # ASS 格式字幕（带样式）
-└── final.mp4             # 嵌入字幕的最终视频
+└── final.<container>     # 嵌入字幕的最终视频（由 embedder.output_container 决定，通常为 mp4）
 ```
 
 ---
@@ -606,6 +606,7 @@ VAT 根据视频标题和简介自动识别场景类型（游戏、闲聊、歌�
 | [字幕样式指南](docs/subtitle_style_guide.md) | ASS 字幕样式模板说明 |
 | [多源下载设计（归档）](docs/archive/design_multi_source_download.md) | 本地文件/直链/YouTube 多源下载架构设计 |
 | [已知问题](docs/known_issues.md) | 已知限制与 LLM 成本参考 |
+| [网络与全流程健壮性](docs/ROBUSTNESS_AND_OPERATIONS.md) | 代理路由、真实生日流程证据、阶段合同与 Watch 上线门禁 |
 | [Watch Mode 文档](docs/WATCH_MODE_SPEC.md) | Watch 模式设计与实现 |
 | [ASR 增强实验](docs/ASR_ENHANCEMENT_EXPERIMENT.md) | 空 chunk 重试、分块参数调优等实验记录 |
 

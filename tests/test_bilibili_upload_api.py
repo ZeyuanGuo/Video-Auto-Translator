@@ -8,7 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vat.uploaders.bilibili import BilibiliUploader, UploadResult, create_bilibili_uploader
+from vat.config import DIRECT_PROXY_SENTINEL
+from vat.uploaders.bilibili import (
+    BilibiliUploader,
+    UploadResult,
+    create_bilibili_uploader,
+    _without_http_proxy_env,
+)
 
 
 def _make_uploader(tmp_path):
@@ -129,7 +135,7 @@ class TestUploadContracts:
             "db_path": uploader.lock_db_path,
             "resource_type": "bilibili_upload",
             "cooldown_seconds": 42,
-            "timeout_seconds": 1800,
+            "timeout_seconds": 6 * 3600,
             "lock_ttl_seconds": 7200,
             "max_concurrent": 3,
         }]
@@ -207,6 +213,45 @@ class TestUploadContracts:
 
         assert result.success is False
         assert result.error == "submit failed"
+
+    def test_upload_returns_clear_failure_when_video_part_missing(self, tmp_path, monkeypatch):
+        uploader = _make_uploader(tmp_path)
+        video = tmp_path / "video.mp4"
+        video.write_bytes(b"00")
+        client = _FakeBiliClient()
+        client.upload_result = None
+        monkeypatch.setattr("vat.uploaders.bilibili.Data", _FakeData)
+        monkeypatch.setattr("vat.uploaders.bilibili.BiliBili", lambda _data: client)
+
+        result = uploader.upload(
+            video_path=video,
+            title="标题",
+            description="简介",
+            tid=21,
+            tags=["tag"],
+        )
+
+        assert result.success is False
+        assert "未返回有效的视频分P信息" in result.error
+
+    def test_upload_rejects_success_code_without_bvid(self, tmp_path, monkeypatch):
+        uploader = _make_uploader(tmp_path)
+        video = tmp_path / "video.mp4"
+        video.write_bytes(b"00")
+        client = _FakeBiliClient(submit_payload={"code": 0, "data": {"aid": 123}})
+        monkeypatch.setattr("vat.uploaders.bilibili.Data", _FakeData)
+        monkeypatch.setattr("vat.uploaders.bilibili.BiliBili", lambda _data: client)
+
+        result = uploader.upload(
+            video_path=video,
+            title="标题",
+            description="简介",
+            tid=21,
+            tags=["tag"],
+        )
+
+        assert result.success is False
+        assert "缺少 bvid" in result.error
 
     def test_upload_retries_keyerror_then_succeeds(self, tmp_path, monkeypatch):
         uploader = _make_uploader(tmp_path)
@@ -302,13 +347,14 @@ class TestReplacementUploadContracts:
             "db_path": uploader.lock_db_path,
             "resource_type": "bilibili_upload",
             "cooldown_seconds": 33,
-            "timeout_seconds": 1800,
+            "timeout_seconds": 6 * 3600,
             "lock_ttl_seconds": 7200,
             "max_concurrent": 2,
         }]
 
     def test_upload_replacement_file_temporarily_bypasses_env_proxy(self, tmp_path, monkeypatch):
         uploader = _make_uploader(tmp_path)
+        uploader.proxy = DIRECT_PROXY_SENTINEL
         video = tmp_path / "replacement.mp4"
         video.write_bytes(b"00")
         snapshots = []
@@ -436,6 +482,32 @@ class TestSeasonCreationAndListingContracts:
 
 
 class TestBilibiliUploaderHelpers:
+    @pytest.mark.parametrize("proxy", [None, "", DIRECT_PROXY_SENTINEL, "http://proxy.example:8080"])
+    def test_constructor_preserves_three_route_states(self, tmp_path, monkeypatch, proxy):
+        monkeypatch.setattr("vat.uploaders.bilibili.BILIUP_AVAILABLE", True)
+        uploader = BilibiliUploader(str(tmp_path / "cookies.json"), proxy=proxy)
+        assert uploader.proxy == (proxy or None)
+
+    @pytest.mark.parametrize("proxy", [DIRECT_PROXY_SENTINEL, "http://proxy.example:8080"])
+    def test_biliup_environment_route_is_explicit_and_restored(self, monkeypatch, proxy):
+        monkeypatch.setenv("HTTP_PROXY", "http://host.example:8080")
+        monkeypatch.setenv("NO_PROXY", "example.com")
+
+        with _without_http_proxy_env(proxy):
+            if proxy == DIRECT_PROXY_SENTINEL:
+                assert "HTTP_PROXY" not in os.environ
+            else:
+                assert os.environ["HTTP_PROXY"] == proxy
+            assert "NO_PROXY" not in os.environ
+
+        assert os.environ["HTTP_PROXY"] == "http://host.example:8080"
+        assert os.environ["NO_PROXY"] == "example.com"
+
+    def test_biliup_environment_route_inherits_when_proxy_is_none(self, monkeypatch):
+        monkeypatch.setenv("HTTP_PROXY", "http://host.example:8080")
+        with _without_http_proxy_env(None):
+            assert os.environ["HTTP_PROXY"] == "http://host.example:8080"
+
     def test_get_upload_limit_contains_expected_keys(self, tmp_path):
         uploader = _make_uploader(tmp_path)
 
@@ -451,7 +523,8 @@ class TestBilibiliUploaderHelpers:
 
         assert categories[160] == "生活"
 
-    def test_create_bilibili_uploader_uses_config_values(self):
+    @pytest.mark.parametrize("proxy", [None, DIRECT_PROXY_SENTINEL, "http://proxy.example:8080"])
+    def test_create_bilibili_uploader_uses_config_values(self, proxy):
         config = SimpleNamespace(
             storage=SimpleNamespace(
                 database_path="/tmp/test.db",
@@ -466,7 +539,8 @@ class TestBilibiliUploaderHelpers:
                     threads=5,
                     upload_interval=75,
                 )
-            )
+            ),
+            get_stage_proxy_for_client=lambda stage: proxy,
         )
 
         uploader = create_bilibili_uploader(config)
@@ -478,3 +552,4 @@ class TestBilibiliUploaderHelpers:
         assert uploader.lock_db_path == "/tmp/test.db"
         assert uploader.upload_interval == 75
         assert uploader.max_concurrent_uploads == 4
+        assert uploader.proxy == proxy

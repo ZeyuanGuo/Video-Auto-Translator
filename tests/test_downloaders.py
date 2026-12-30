@@ -75,6 +75,11 @@ class TestYdlOpts:
         opts = dl._get_ydl_opts(Path("/tmp/test"))
         assert 'proxy' not in opts
 
+    def test_direct_route_disables_environment_proxy(self):
+        dl = YouTubeDownloader(trust_env=False)
+        opts = dl._get_ydl_opts(Path("/tmp/test"))
+        assert opts["proxy"] == ""
+
     def test_cookies_included_when_file_exists(self, tmp_path):
         cookie_file = tmp_path / "cookies.txt"
         cookie_file.write_text("# Netscape cookies")

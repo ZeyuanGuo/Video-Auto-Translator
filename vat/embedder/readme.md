@@ -51,7 +51,7 @@
 │  ┌─────────────────────────────────────────────────────────────────────┐    │
 │  │ 输出文件                                                            │    │
 │  │   <output_dir>/<video_id>/                                          │    │
-│  │       └─ final.mp4 (或 final.mkv)                                   │    │
+│  │       └─ final.<container> (通常 final.mp4，也可 final.mkv)          │    │
 │  └─────────────────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -62,7 +62,7 @@
 
 | 阶段名 | TaskStep 枚举 | 依赖 | 输出 |
 |--------|---------------|------|------|
-| **EMBED** | `TaskStep.EMBED` | `TRANSLATE` | `final.mp4` / `final.mkv` |
+| **EMBED** | `TaskStep.EMBED` | `TRANSLATE` | `final.<container>`（通常 `final.mp4`，也可 `final.mkv`） |
 
 ```python
 # vat/models.py
@@ -183,6 +183,16 @@ ffmpeg -i video.mp4 -i subtitle.ass \
    - av1_nvenc (AV1，如支持)
 ```
 
+### 4.3 单视频分块并行
+
+当前生产流程使用单个连续 NVENC 编码器，不自动分块。实验路径按真实帧数分片，
+各块复用完整字幕时间轴并预热 ASS 碰撞状态，拼接后一次性复用原始音频；它已经通过
+原始烧字帧、字幕动画和音频时间轴测试，但独立 NVENC 编码会重置 GOP 和码控状态，
+最终解码像素并不与单片严格相等。因此分块仅保留给测试与手动实验，不能用于证明
+生产输出严格一致。非零视频起点、VFR、多轨和帧数不符的输入拒绝分块。
+
+设计、门禁和合成样本视觉检查见 `docs/EMBED_CHUNKING_TEST_PLAN.md`。
+
 ---
 
 ## 5. GPU 使用与编码器选择
@@ -193,16 +203,9 @@ ffmpeg -i video.mp4 -i subtitle.ass \
 - 禁止 CPU 回退
 - 如果 GPU 不可用，阶段将失败并报错
 
-```python
-# vat/embedder/ffmpeg_wrapper.py
-device_str, gpu_id = resolve_gpu_device(
-    gpu_device,
-    allow_cpu_fallback=False,  # 遵循 GPU 原则
-    min_free_memory_mb=1000
-)
-if not use_gpu:
-    raise RuntimeError("Embed 阶段需要 GPU，按 GPU 原则禁止 CPU 回退")
-```
+NVENC 会话按健康物理 GPU 编号计数，自动分配只在 `get_visible_gpu_ids()` 返回的可见设备中均衡。缓存过的其他设备不会扩大当前可见范围；没有健康可见 GPU 时直接报错。
+
+硬字幕与违规遮罩都通过 `get_cuda_device_index()` 将物理 GPU 的 UUID 映射为 FFmpeg 的 CUDA 逻辑编号，并同时用于 `-gpu` 和 `-hwaccel_device`。数字或 UUID 形式的 `CUDA_VISIBLE_DEVICES` 都按 CUDA 驱动的实际可见顺序处理，不把数字掩码当作物理编号。映射失败不回退到原始编号，也不改用 CPU。
 
 ### 5.2 编码器映射
 
@@ -297,8 +300,7 @@ FFmpeg 命令中会添加 `fontsdir` 参数：
 
 | 文件 | 说明 |
 |------|------|
-| `final.mp4` | 嵌入字幕后的视频（MP4 容器） |
-| `final.mkv` | 嵌入字幕后的视频（MKV 容器） |
+| `final.<container>` | 嵌入字幕后的视频；容器由 `output_container` 决定（`mp4` 或 `mkv`） |
 | `translated.ass` | 中间产物：带样式的 ASS 字幕 |
 
 ### 7.3 ASS 生成条件
@@ -327,6 +329,7 @@ embedder:
   audio_codec: "copy"         # "copy" | "aac"
   crf: 28                     # 质量参数 (0-51，越小越好)
   preset: "p4"                # NVENC 预设 (p1-p7)
+  # 生产使用单片编码；分块实验尚未达到最终解码像素严格一致
 
 gpu:
   device: "auto"              # "auto" | "cuda:N" | "cpu"

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vat.web.jobs import JobManager, JobStatus, WebJob
+from vat.web.jobs import JobConflictError, JobManager, JobStatus, WebJob
 
 
 @pytest.fixture
@@ -193,6 +193,34 @@ class TestProgressLogParsing:
 
 class TestJobProcessStartupCleanup:
 
+    def test_duplicate_submit_leaves_real_child_running(self, job_env, monkeypatch):
+        import signal
+        import time
+        from vat.database import Database
+
+        jm, _, _ = job_env
+        Database(jm.db_path)
+        monkeypatch.setattr(jm, '_build_process_command', lambda *args, **kwargs: [
+            sys.executable, '-c', 'import time; time.sleep(30)',
+        ])
+        job_id = jm.submit_process_job(video_ids=['owned-test-video'], steps=['download'])
+        job = jm.get_job(job_id)
+        try:
+            assert job.status == JobStatus.RUNNING
+            assert jm._is_process_alive(job.pid)
+            with pytest.raises(JobConflictError):
+                jm.submit_process_job(video_ids=['owned-test-video'], steps=['download'])
+            assert jm._is_process_alive(job.pid)
+            assert len(jm.list_jobs()) == 1
+        finally:
+            # Only this temporary DB's freshly spawned child is terminated.
+            if jm._is_process_alive(job.pid):
+                os.killpg(job.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            while jm._is_process_alive(job.pid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not jm._is_process_alive(job.pid)
+
     def test_start_job_process_kills_spawned_process_when_db_update_fails(self, job_env, monkeypatch):
         jm, _, _ = job_env
         fake_process = MagicMock(pid=43210)
@@ -245,7 +273,10 @@ class TestVideoDeduplication:
                 gpu_id INTEGER,
                 started_at TIMESTAMP,
                 completed_at TIMESTAMP,
-                error_message TEXT
+                error_message TEXT,
+                owner_pid INTEGER,
+                owner_started_at TEXT,
+                heartbeat_at TIMESTAMP
             )
         """)
         conn.commit()
@@ -259,10 +290,10 @@ class TestVideoDeduplication:
         from datetime import datetime
         with jm._get_connection() as conn:
             conn.execute("""
-                INSERT INTO web_jobs (job_id, video_ids, steps, status, created_at)
-                VALUES (?, ?, ?, 'running', ?)
+                INSERT INTO web_jobs (job_id, video_ids, steps, status, pid, created_at, started_at)
+                VALUES (?, ?, ?, 'running', ?, ?, ?)
             """, (job_id, json.dumps(video_ids), json.dumps(steps),
-                  datetime.now().isoformat()))
+                  os.getpid(), datetime.now().isoformat(), datetime.now().isoformat()))
 
     def _insert_task(self, db_path, video_id, step, status):
         """插入一条 task 记录"""
@@ -280,6 +311,69 @@ class TestVideoDeduplication:
         self._insert_running_job(jm, "job1", ["v1", "v2", "v3"], ["download", "whisper"])
         result = jm.get_running_video_ids()
         assert result == {"v1", "v2", "v3"}
+
+    def test_submit_rejects_active_video_without_changing_owner(self, env, monkeypatch):
+        jm, db_path = env
+        self._insert_running_job(jm, "owner", ["v1"], ["download"])
+        self._insert_task(db_path, "v1", "download", "running")
+        start = MagicMock()
+        monkeypatch.setattr(jm, '_start_job_process', start)
+
+        with pytest.raises(JobConflictError) as error:
+            jm.submit_process_job(video_ids=["v1"], steps=["whisper"], force=True)
+
+        assert error.value.video_ids == ["v1"]
+        start.assert_not_called()
+        assert jm.get_job("owner").status == JobStatus.RUNNING
+        with jm._get_connection() as conn:
+            row = conn.execute("SELECT status FROM tasks WHERE video_id = 'v1'").fetchone()
+        assert row['status'] == 'running'
+
+    def test_submit_allows_video_finished_in_still_running_batch(self, env, monkeypatch):
+        jm, db_path = env
+        self._insert_running_job(jm, "batch", ["v1", "v2"], ["download"])
+        self._insert_task(db_path, "v1", "download", "completed")
+        monkeypatch.setattr(jm, '_start_job_process', MagicMock())
+
+        new_job = jm.submit_process_job(video_ids=["v1"], steps=["whisper"])
+
+        assert jm.get_job(new_job).video_ids == ["v1"]
+        assert jm.get_job("batch").status == JobStatus.RUNNING
+
+    def test_forced_running_job_reserves_preexisting_completed_tasks(self, env, monkeypatch):
+        jm, db_path = env
+        self._insert_running_job(jm, 'forced-job', ['v1'], ['download'])
+        with jm._get_connection() as conn:
+            conn.execute("UPDATE web_jobs SET force = 1 WHERE job_id = 'forced-job'")
+        self._insert_task(db_path, 'v1', 'download', 'completed')
+        monkeypatch.setattr(jm, '_start_job_process', MagicMock())
+
+        assert jm.get_running_video_ids() == {'v1'}
+        assert jm.get_running_job_for_video('v1').job_id == 'forced-job'
+        with pytest.raises(JobConflictError):
+            jm.submit_process_job(video_ids=['v1'], steps=['download'])
+
+    def test_submit_rejects_running_direct_cli_task_without_web_job(self, env, monkeypatch):
+        jm, db_path = env
+        self._insert_task(db_path, 'cli-video', 'download', 'running')
+        start = MagicMock()
+        monkeypatch.setattr(jm, '_start_job_process', start)
+
+        with pytest.raises(JobConflictError):
+            jm.submit_process_job(video_ids=['cli-video'], steps=['whisper'])
+
+        start.assert_not_called()
+        assert jm.list_jobs() == []
+
+    def test_submit_ignores_historical_running_task_after_newer_completion(self, env, monkeypatch):
+        jm, db_path = env
+        self._insert_task(db_path, 'cli-video', 'download', 'running')
+        self._insert_task(db_path, 'cli-video', 'download', 'completed')
+        monkeypatch.setattr(jm, '_start_job_process', MagicMock())
+
+        job_id = jm.submit_process_job(video_ids=['cli-video'], steps=['whisper'])
+
+        assert jm.get_job(job_id).video_ids == ['cli-video']
 
     def test_completed_video_unblocked(self, env):
         """v1 完成所有步骤 → v1 不阻塞，v2/v3 仍阻塞"""
@@ -373,12 +467,14 @@ class TestVideoDeduplication:
         with jm._get_connection() as conn:
             conn.execute("""
                 INSERT INTO web_jobs (
-                    job_id, video_ids, steps, status, created_at, task_params
-                ) VALUES (?, ?, ?, 'running', ?, ?)
+                    job_id, video_ids, steps, status, pid, created_at, started_at, task_params
+                ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
             """, (
                 "job1",
                 json.dumps(["v_processing"]),
                 json.dumps(["download"]),
+                os.getpid(),
+                datetime.now().isoformat(),
                 datetime.now().isoformat(),
                 json.dumps({"todo_video_ids": ["v_todo"]}),
             ))
@@ -388,6 +484,34 @@ class TestVideoDeduplication:
 
 
 class TestTaskParamsPersistence:
+
+    def test_concurrent_submit_reserves_video_once(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        db_path = str(tmp_path / 'jobs.db')
+        managers = [JobManager(db_path, str(tmp_path / 'logs')) for _ in range(8)]
+        start = MagicMock()
+        for manager in managers:
+            monkeypatch.setattr(manager, '_start_job_process', start)
+        barrier = Barrier(len(managers))
+
+        def submit(manager):
+            barrier.wait(timeout=5)
+            try:
+                return manager.submit_process_job(video_ids=['v1', 'v1'], steps=['download'])
+            except JobConflictError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=len(managers)) as pool:
+            results = list(pool.map(submit, managers))
+
+        assert sum(job_id is not None for job_id in results) == 1
+        assert start.call_count == 1
+        jobs = managers[0].list_jobs()
+        assert len(jobs) == 1
+        assert jobs[0].video_ids == ['v1']
+
     """测试 task_params 统一持久化：process 特有参数存入 task_params JSON 字段"""
 
     def test_submit_job_rolls_back_db_record_when_start_fails(self):
@@ -437,6 +561,22 @@ class TestTaskParamsPersistence:
             assert job.task_params['playlist_id'] == 'PL_abc'
             assert job.task_params['upload_batch_size'] == 3
             assert job.task_params['upload_mode'] == 'dtime'
+        finally:
+            shutil.rmtree(tmpdir)
+
+    def test_submit_process_job_persists_concrete_steps_for_all_and_groups(self):
+        import tempfile, shutil
+        tmpdir = tempfile.mkdtemp()
+        try:
+            jm = JobManager(os.path.join(tmpdir, "test.db"), os.path.join(tmpdir, "logs"))
+            from unittest.mock import patch
+            with patch.object(jm, '_start_job_process'):
+                all_job = jm.submit_job(video_ids=["v1"], steps=["all"])
+                asr_job = jm.submit_job(video_ids=["v2"], steps=["asr"])
+            assert jm.get_job(all_job).steps == [
+                "download", "whisper", "split", "optimize", "translate", "embed", "upload"
+            ]
+            assert jm.get_job(asr_job).steps == ["whisper", "split"]
         finally:
             shutil.rmtree(tmpdir)
 
@@ -680,6 +820,21 @@ class TestTaskParamsPersistence:
         """_build_tools_command 对未知 tools task_type 应 fail-fast。"""
         with pytest.raises(ValueError, match="Unknown tools task_type"):
             JobManager._build_tools_command("unknown-type", {})
+
+    def test_build_tools_command_preserves_custom_network_url(self):
+        """Web 自定义网络地址必须传给 CLI 的 --path 参数。"""
+        cmd = JobManager._build_tools_command(
+            "test-center",
+            {
+                "kind": "network",
+                "target_id": "custom",
+                "url": "https://example.com/health",
+                "stage": "downloader",
+            },
+        )
+
+        assert cmd[cmd.index("--path") + 1] == "https://example.com/health"
+        assert cmd[cmd.index("--stage") + 1] == "downloader"
     @pytest.fixture
     def env(self):
         import sqlite3, shutil
@@ -697,7 +852,10 @@ class TestTaskParamsPersistence:
                 gpu_id INTEGER,
                 started_at TIMESTAMP,
                 completed_at TIMESTAMP,
-                error_message TEXT
+                error_message TEXT,
+                owner_pid INTEGER,
+                owner_started_at TEXT,
+                heartbeat_at TIMESTAMP
             )
         """)
         conn.commit()
@@ -735,6 +893,135 @@ class TestTaskParamsPersistence:
         assert error is not None
         assert "缺少" in error or "未完成" in error
 
+    def test_running_video_ids_reaps_dead_started_job(self, env, monkeypatch):
+        jm, db_path = env
+        from datetime import datetime
+
+        self._insert_job(jm, "dead-job", ["v1"], ["download"], pid=43210)
+        with jm._get_connection() as conn:
+            conn.execute(
+                "UPDATE web_jobs SET started_at = ? WHERE job_id = ?",
+                (datetime.now().isoformat(), "dead-job"),
+            )
+        monkeypatch.setattr("vat.web.jobs.JobManager._is_process_alive", lambda _self, _pid: False)
+
+        assert jm.get_running_video_ids() == set()
+        job = jm.get_job("dead-job")
+        assert job.status == JobStatus.FAILED
+
+    def test_running_video_ids_reaps_old_pending_job(self, env, monkeypatch):
+        jm, _ = env
+        from datetime import datetime, timedelta
+        import json
+
+        old = (datetime.now() - timedelta(seconds=jm.PENDING_LAUNCH_TIMEOUT_SECONDS + 1)).isoformat()
+        with jm._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO web_jobs
+                   (job_id, video_ids, steps, gpu_device, force, status, created_at)
+                   VALUES (?, ?, ?, 'auto', 0, 'pending', ?)""",
+                ("pending-dead", json.dumps(["v1"]), json.dumps(["download"]), old),
+            )
+
+        assert jm.get_running_video_ids() == set()
+        assert jm.get_job("pending-dead").status == JobStatus.FAILED
+
+    def test_cleanup_preserves_running_task_without_web_job_owner(self, env, monkeypatch):
+        """Web 启动清理不能误伤直接 CLI 进程创建的 task。"""
+        jm, db_path = env
+        self._insert_task(db_path, "cli-video", "translate", "running")
+        monkeypatch.setattr("vat.web.jobs.JobManager._is_process_alive", lambda _self, _pid: False)
+
+        jm.cleanup_all_orphaned_running_tasks()
+
+        with jm._get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, error_message FROM tasks WHERE video_id = ? AND step = ?",
+                ("cli-video", "translate"),
+            ).fetchone()
+        assert row["status"] == "running"
+        assert row["error_message"] is None
+
+    @pytest.mark.parametrize("new_web_job", [False, True])
+    def test_old_job_cleanup_preserves_new_live_task_owner(self, env, monkeypatch, new_web_job):
+        from vat.database import _process_identity
+        from datetime import datetime
+
+        jm, db_path = env
+        self._insert_job(jm, "old-dead", ["v1"], ["download"], pid=99999999)
+        if new_web_job:
+            self._insert_job(jm, "new-live", ["v1"], ["download"], pid=os.getpid())
+        self._insert_task(db_path, "v1", "download", "running")
+        with jm._get_connection() as conn:
+            conn.execute(
+                """UPDATE tasks SET owner_pid = ?, owner_started_at = ?, heartbeat_at = ?
+                   WHERE video_id = 'v1'""",
+                (os.getpid(), _process_identity(os.getpid()), datetime.now()),
+            )
+        monkeypatch.setattr(jm, "_is_process_alive", lambda pid: pid == os.getpid())
+
+        jm.cleanup_all_orphaned_running_tasks()
+
+        with jm._get_connection() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE video_id = 'v1'").fetchone()
+        assert task["status"] == "running"
+        assert task["owner_pid"] == os.getpid()
+        assert task["error_message"] is None
+        assert jm.get_job("old-dead").status == JobStatus.FAILED
+        if new_web_job:
+            assert jm.get_job("new-live").status == JobStatus.RUNNING
+
+    def test_cleanup_fails_dead_owner_and_clears_ownership(self, env, monkeypatch):
+        from datetime import datetime
+
+        jm, db_path = env
+        self._insert_job(jm, "old-dead", ["v1"], ["download"], pid=99999999)
+        self._insert_task(db_path, "v1", "download", "running")
+        with jm._get_connection() as conn:
+            conn.execute(
+                """UPDATE tasks SET owner_pid = 99999999, owner_started_at = 'dead',
+                   heartbeat_at = ? WHERE video_id = 'v1'""",
+                (datetime.now(),),
+            )
+        monkeypatch.setattr(jm, "_is_process_alive", lambda _pid: False)
+
+        jm.cleanup_all_orphaned_running_tasks()
+
+        with jm._get_connection() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE video_id = 'v1'").fetchone()
+        assert task["status"] == "failed"
+        assert task["completed_at"] is not None
+        assert task["owner_pid"] is None
+        assert task["owner_started_at"] is None
+        assert task["heartbeat_at"] is None
+        assert jm.get_job("old-dead").status == JobStatus.FAILED
+
+    def test_late_status_poll_cannot_replace_already_finalized_job(self, env, monkeypatch):
+        from datetime import datetime
+
+        jm, db_path = env
+        self._insert_job(jm, "dead-job", ["v1"], ["download"], pid=99999999)
+        self._insert_task(db_path, "v1", "download", "completed")
+        monkeypatch.setattr(jm, "_is_process_alive", lambda _pid: False)
+
+        def finalize_during_poll(_job):
+            with jm._get_connection() as conn:
+                conn.execute(
+                    """UPDATE web_jobs SET status = 'completed', progress = 1,
+                       finished_at = ? WHERE job_id = 'dead-job'""",
+                    (datetime.now(),),
+                )
+            return JobStatus.FAILED, "late stale result", 0.0
+
+        monkeypatch.setattr(jm, "_determine_job_result", finalize_during_poll)
+
+        jm.update_job_status("dead-job")
+
+        job = jm.get_job("dead-job")
+        assert job.status == JobStatus.COMPLETED
+        assert job.error is None
+        assert job.progress == 1.0
+
     def test_determine_job_result_marks_missing_videos_as_partial_failure(self, env):
         jm, db_path = env
         self._insert_job(jm, "job2", ["v1", "v2"], ["download", "whisper"])
@@ -748,6 +1035,19 @@ class TestTaskParamsPersistence:
         assert progress == 0.5
         assert error is not None
         assert "v2" in error
+
+    def test_determine_job_result_accepts_skipped_tasks_as_satisfied(self, env):
+        jm, db_path = env
+        self._insert_job(jm, "job-skipped", ["v1"], ["download", "whisper"])
+        self._insert_task(db_path, "v1", "download", "skipped")
+        self._insert_task(db_path, "v1", "whisper", "completed")
+        job = jm.get_job("job-skipped")
+
+        status, error, progress = jm._determine_job_result(job)
+
+        assert status == JobStatus.COMPLETED
+        assert error is None
+        assert progress == 1.0
 
 
 class TestCancelJobContracts:

@@ -1,8 +1,15 @@
 """上传模板渲染契约测试。"""
 
 from types import SimpleNamespace
+import pytest
 
-from vat.uploaders.template import TemplateRenderer, build_upload_context, render_upload_metadata, _format_duration
+from vat.uploaders.template import (
+    TemplateRenderer,
+    build_upload_context,
+    render_upload_metadata,
+    validate_upload_metadata,
+    _format_duration,
+)
 
 
 def _make_video(metadata=None, title="原标题"):
@@ -65,6 +72,19 @@ class TestBuildUploadContext:
 
         assert context["translated_title"] == ""
         assert context["translated_desc"] == ""
+
+    def test_build_upload_context_uses_summary_when_full_description_is_empty(self):
+        video = _make_video({
+            "translated": {
+                "title_translated": "标题",
+                "description_translated": "",
+                "description_summary": "这是视频简介摘要。",
+            }
+        })
+
+        context = build_upload_context(video)
+
+        assert context["translated_desc"] == "这是视频简介摘要。"
 
     def test_build_upload_context_extracts_stage_model_names(self):
         video = _make_video({
@@ -182,6 +202,21 @@ class TestRenderUploadMetadata:
         )
 
         assert rendered["title"] == "【覆盖频道】翻译标题"
+
+    def test_validate_upload_metadata_rejects_missing_required_translation(self):
+        video = _make_video({"uploader": "原频道"})
+        rendered = render_upload_metadata(
+            video,
+            {"title": "${translated_title}", "description": "${translated_desc}"},
+        )
+        with pytest.raises(ValueError, match="translated_title"):
+            validate_upload_metadata(rendered, {"title": "${translated_title}", "description": "${translated_desc}"}, "vid1")
+
+    def test_validate_upload_metadata_rejects_unresolved_custom_variable(self):
+        video = _make_video({"translated": {"title_translated": "标题"}})
+        rendered = render_upload_metadata(video, {"title": "${missing}", "description": ""})
+        with pytest.raises(ValueError, match="missing"):
+            validate_upload_metadata(rendered, {"title": "${missing}", "description": ""}, "vid1")
 
 
 class TestTemplateDurationFormatting:

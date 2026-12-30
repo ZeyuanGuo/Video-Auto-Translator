@@ -35,12 +35,16 @@ playlist_url (YouTube)
     │          │   └─ 历史中断残留且 `upload_order_index=0`：直接清理残留记录
     │          └─ error：临时失败（下次 sync 可重试）
     │
-    ├─ 4. 统一写入 DB（只写允许保留的视频）
+    ├─ 4. 先保存真正新候选的 watch_pending_video_ids，再统一写成员
     │
     ├─ 5. 分配 upload_order_index（增量式，1=最旧）
     │
-    └─ 返回 SyncResult(new_videos, existing_videos, total)
+    └─ 返回 SyncResult(new_videos, existing_videos, watch_new_videos, total)
 ```
+
+Watch 高水位跳过置顶的已知预约/直播；首次导入和历史回填不生成自动候选。
+待办以 Playlist metadata 为归属记录，完成或明确不可用后才清除，不按最近条目位置猜测。
+直播状态和预约时间使用 metadata-only 探测，成功状态回写不依赖发布日期。
 
 ### 2.2 方法一览
 

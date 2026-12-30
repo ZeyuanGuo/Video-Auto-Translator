@@ -48,6 +48,11 @@
         </div>
         
         <!-- 任务详情 -->
+        <div id="download-activity" class="hidden mb-4 border-l-4 border-blue-500 bg-blue-50 p-3 text-sm text-gray-800 break-words">
+            <div id="download-activity-state" class="font-medium"></div>
+            <div id="download-activity-counters" class="mt-1"></div>
+            <div id="download-activity-streams" class="mt-1 text-gray-600 break-all"></div>
+        </div>
         <div class="grid grid-cols-2 gap-4 text-sm">
             <div>
                 <span class="text-gray-500">视频数量:</span>
@@ -174,6 +179,24 @@ function updateProgressBar(progress) {
     if (progressBar) progressBar.style.width = percent + '%';
 }
 
+function updateDownloadActivity(data) {
+    if (data.current_step) {
+        document.getElementById('current-step-display').textContent = data.current_step;
+    }
+    const activity = data.download_activity;
+    const panel = document.getElementById('download-activity');
+    panel.classList.toggle('hidden', !activity);
+    if (!activity) return;
+    document.getElementById('download-activity-state').textContent = activity.state === 'receiving'
+        ? '正在实时接收直播，尚未结束' : '直播接收暂时停顿，等待分片或网络重试';
+    document.getElementById('download-activity-counters').textContent =
+        '已接收 ' + (activity.bytes / (1024 ** 3)).toFixed(2) + ' GiB，最近写入 ' +
+        new Date(activity.updated_at * 1000).toLocaleTimeString() + '，完整性待校验';
+    document.getElementById('download-activity-streams').textContent = activity.streams.map(stream =>
+        stream.filename + (stream.fragment != null ? '：分片 ' + stream.fragment + '/' + (stream.fragment_count || '?') : '')
+    ).join(' | ');
+}
+
 function appendLog(message) {
     const line = document.createElement('div');
     line.textContent = message;
@@ -252,6 +275,7 @@ async function checkTaskStatus() {
             const data = await response.json();
             // 更新进度条
             updateProgressBar(data.progress);
+            updateDownloadActivity(data);
             
             if (data.status !== 'running') {
                 stopProgressPolling();
@@ -279,6 +303,7 @@ function startProgressPolling() {
             if (response.ok) {
                 const data = await response.json();
                 updateProgressBar(data.progress);
+                updateDownloadActivity(data);
                 if (data.status !== 'running') {
                     stopProgressPolling();
                 }

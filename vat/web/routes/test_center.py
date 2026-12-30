@@ -42,6 +42,17 @@ class VideoProbeRequest(BaseModel):
     path: str = ""
 
 
+class NetworkTestRequest(BaseModel):
+    target_id: str = ""
+    url: str = ""
+    stage: str = ""
+
+
+class NetworkRouteRequest(BaseModel):
+    stage: str
+    route_id: str
+
+
 _ACTIVE_JOB_STATUSES = [JobStatus.PENDING, JobStatus.RUNNING]
 
 
@@ -72,6 +83,39 @@ async def run_llm_target(body: RunTargetRequest):
 @router.post("/llm/run-all")
 async def run_all_llm_targets():
     return await run_in_threadpool(_submit_test_center_job, {"kind": "llm-all"})
+
+
+@router.get("/network/targets")
+async def list_network_targets():
+    return await run_in_threadpool(test_center_service.list_network_targets)
+
+
+@router.get("/network/routes")
+async def list_network_routes():
+    return await run_in_threadpool(test_center_service.list_network_routes)
+
+
+@router.post("/network/routes")
+async def save_network_route(body: NetworkRouteRequest):
+    try:
+        return await run_in_threadpool(test_center_service.save_network_route, body.stage, body.route_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/network/run")
+async def run_network_target(body: NetworkTestRequest):
+    if not body.target_id and not body.url:
+        raise HTTPException(400, "target_id 或 url 至少填写一个")
+    return await run_in_threadpool(
+        _submit_test_center_job,
+        {"kind": "network", "target_id": body.target_id, "url": body.url, "stage": body.stage},
+    )
+
+
+@router.post("/network/run-all")
+async def run_all_network_targets():
+    return await run_in_threadpool(_submit_test_center_job, {"kind": "network-all"})
 
 
 @router.post("/prompt-preview")

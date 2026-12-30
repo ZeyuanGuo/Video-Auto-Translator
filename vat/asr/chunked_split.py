@@ -45,6 +45,8 @@ class ChunkedSplitter:
         model_upgrade_chain: List[str] | None = None,
         api_key: str = "",
         base_url: str = "",
+        proxy: str = "",
+        chunk_concurrency: int = 3,
     ):
         """
         初始化分块断句器
@@ -79,11 +81,15 @@ class ChunkedSplitter:
         self.model_upgrade_chain = model_upgrade_chain
         self.api_key = api_key
         self.base_url = base_url
+        self.proxy = proxy
+        self.chunk_concurrency = int(chunk_concurrency)
         
         # 验证参数合理性
         assert self.overlap < self.chunk_size, \
             f"overlap ({self.overlap}) 必须小于 chunk_size ({self.chunk_size})"
         assert self.overlap >= 1, "overlap 至少为 1"
+        assert self.chunk_concurrency >= 1, \
+            f"chunk_concurrency ({self.chunk_concurrency}) 必须 >= 1"
     
     def split(self, asr_data: ASRData, progress_callback=None) -> ASRData:
         """
@@ -114,6 +120,78 @@ class ChunkedSplitter:
         completed_count = 0
         count_lock = threading.Lock()
         
+        def _status_code(exc: Exception):
+            status_code = getattr(exc, "status_code", None)
+            if status_code is None:
+                response = getattr(exc, "response", None)
+                status_code = getattr(response, "status_code", None) if response is not None else None
+            try:
+                return int(status_code) if status_code is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        def _is_gateway_timeout(exc: Exception) -> bool:
+            return _status_code(exc) == 524 or "524" in str(exc)
+
+        def _small_chunks(source: List[ASRDataSeg], size: int):
+            windows = []
+            i = 0
+            while i < len(source):
+                end = min(i + size, len(source))
+                if len(source) - end <= self.overlap:
+                    end = len(source)
+                windows.append(source[i:end])
+                if end >= len(source):
+                    break
+                i = end - self.overlap
+            return windows
+
+        def _call_split(source: List[ASRDataSeg], allow_fallback: bool = True) -> List[ASRDataSeg]:
+            """Run one request, with a local smaller-block retry for gateway 524."""
+            chunk_text = "".join(seg.text for seg in source)
+            try:
+                split_texts = split_by_llm(
+                    chunk_text,
+                    model=self.model,
+                    max_word_count_cjk=self.max_word_count_cjk,
+                    max_word_count_english=self.max_word_count_english,
+                    min_word_count_cjk=self.min_word_count_cjk,
+                    min_word_count_english=self.min_word_count_english,
+                    recommend_word_count_cjk=self.recommend_word_count_cjk,
+                    recommend_word_count_english=self.recommend_word_count_english,
+                    scene_prompt=self.scene_prompt,
+                    mode=self.mode,
+                    allow_model_upgrade=self.allow_model_upgrade,
+                    model_upgrade_chain=self.model_upgrade_chain,
+                    api_key=self.api_key,
+                    base_url=self.base_url,
+                    proxy=self.proxy,
+                )
+                return self._realign_timestamps(ASRData(source), split_texts).segments
+            except Exception as exc:
+                fallback_size = max(self.overlap + 1, min(self.chunk_size // 2, len(source) // 2))
+                if (
+                    not allow_fallback
+                    or not _is_gateway_timeout(exc)
+                    or len(source) < 8
+                    or len(source) <= fallback_size
+                ):
+                    raise
+                logger.warning(
+                    "Split 块网关 524，缩小当前块重试: chars=%d, segments=%d -> <=%d",
+                    len(chunk_text), len(source), fallback_size,
+                )
+                merged: List[ASRDataSeg] = []
+                for sub_index, sub_source in enumerate(_small_chunks(source, fallback_size)):
+                    sub_result = _call_split(sub_source, allow_fallback=False)
+                    if sub_index == 0:
+                        merged.extend(sub_result)
+                        continue
+                    overlap_source = sub_source[:self.overlap]
+                    overlap_nchars = sum(len(_normalize(seg.text)) for seg in overlap_source)
+                    merged.extend(self._trim_overlap(sub_result, overlap_nchars, _normalize))
+                return merged
+
         def _process_chunk(chunk_idx: int, chunk_segs: List[ASRDataSeg], start_idx: int, end_idx: int) -> List[ASRDataSeg]:
             """处理单个 chunk：LLM 断句 → 时间戳对齐
             
@@ -126,39 +204,39 @@ class ChunkedSplitter:
             # 合并该块的文本
             chunk_text = "".join(seg.text for seg in chunk_segs)
             
-            # 调用 LLM 断句
-            split_texts = split_by_llm(
-                chunk_text,
-                model=self.model,
-                max_word_count_cjk=self.max_word_count_cjk,
-                max_word_count_english=self.max_word_count_english,
-                min_word_count_cjk=self.min_word_count_cjk,
-                min_word_count_english=self.min_word_count_english,
-                recommend_word_count_cjk=self.recommend_word_count_cjk,
-                recommend_word_count_english=self.recommend_word_count_english,
-                scene_prompt=self.scene_prompt,
-                mode=self.mode,
-                allow_model_upgrade=self.allow_model_upgrade,
-                model_upgrade_chain=self.model_upgrade_chain,
-                api_key=self.api_key,
-                base_url=self.base_url,
-            )
-            
-            # 重新分配时间戳
-            chunk_asr = ASRData(chunk_segs)
-            split_asr = self._realign_timestamps(chunk_asr, split_texts)
+            # A failed future otherwise exposes only the SDK exception and
+            # loses which part of a long recording caused it. Keep the
+            # original exception chained so the stage still fails loudly,
+            # while adding enough context to choose a smaller chunk/route on
+            # the next run.
+            try:
+                split_segments = _call_split(chunk_segs)
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code is None:
+                    response = getattr(exc, "response", None)
+                    status_code = getattr(response, "status_code", None) if response is not None else None
+                status_text = f"HTTP {status_code}; " if status_code is not None else ""
+                raise RuntimeError(
+                    f"Split chunk {chunk_idx + 1}/{num_chunks} failed "
+                    f"(segments {start_idx}-{end_idx}, chars={len(chunk_text)}, "
+                    f"model={self.model}, {status_text}proxy={self.proxy or 'environment'}): {exc}"
+                ) from exc
             
             with count_lock:
                 completed_count += 1
                 if progress_callback:
                     progress_callback(f"断句进度: {completed_count}/{num_chunks} 块")
             
-            return split_asr.segments
+            return split_segments
         
         # 并行处理所有 chunk（仅 LLM 断句 + 时间戳对齐）
         chunk_results: List[List[ASRDataSeg] | None] = [None] * num_chunks
         
-        with ThreadPoolExecutor(max_workers=num_chunks) as executor:
+        # 长直播可能产生几十个块；线程数必须受配置限制，避免一次性
+        # 发出几十个 LLM 请求并突破代理/API 的流量预算。
+        worker_count = min(self.chunk_concurrency, num_chunks)
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
             future_to_idx = {}
             for idx, (chunk_segs, start_idx, end_idx) in enumerate(chunks):
                 future = executor.submit(_process_chunk, idx, chunk_segs, start_idx, end_idx)

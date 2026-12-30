@@ -3,6 +3,7 @@
 """
 import os
 import re
+import threading
 import yaml
 import logging
 from pathlib import Path
@@ -11,6 +12,70 @@ from dataclasses import dataclass, field, asdict
 
 
 logger = logging.getLogger("config")
+
+
+# ProxyConfig used to blindly delete the process environment when the config
+# contained an empty proxy.  That made an otherwise usable environment proxy
+# disappear and also left a stale configured proxy behind after a Web reload.
+# Keep the small amount of process-global state needed to restore values that
+# VAT itself temporarily owns.  Environment values that VAT did not set are
+# never modified by an empty config.
+_HTTP_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_proxy_env_lock = threading.Lock()
+_proxy_env_original: Optional[Dict[str, Optional[str]]] = None
+_DIRECT_PROXY_VALUES = {"direct", "none", "off", "no_proxy"}
+DIRECT_PROXY_SENTINEL = "__VAT_DIRECT__"
+_STAGE_PROXY_FALLBACK_CHAINS = {
+    "downloader": ["downloader"],
+    "split": ["split", "llm"],
+    "translate": ["translate", "llm"],
+    "optimize": ["optimize", "translate", "llm"],
+    "scene_identify": ["scene_identify", "llm"],
+    "video_info_translate": ["video_info_translate", "llm"],
+    "uploader": ["uploader"],
+}
+
+
+def _normalize_proxy_value(value: Any) -> str:
+    if value is None:
+        return ""
+    normalized = str(value).strip()
+    if normalized in {"", '""', "''", "null", "None"}:
+        return ""
+    return normalized
+
+
+def _is_direct_proxy(value: str) -> bool:
+    return (value or "").strip().lower() in _DIRECT_PROXY_VALUES
+
+
+def _apply_configured_http_proxy(proxy: str) -> None:
+    """Apply the global proxy without destroying externally supplied env state."""
+    global _proxy_env_original
+
+    with _proxy_env_lock:
+        if proxy:
+            # Capture the pre-VAT environment once.  Replacing one configured
+            # proxy with another must keep the same restoration baseline.
+            if _proxy_env_original is None:
+                _proxy_env_original = {
+                    name: os.environ.get(name) for name in _HTTP_PROXY_ENV_VARS
+                }
+            for name in _HTTP_PROXY_ENV_VARS:
+                os.environ[name] = proxy
+            return
+
+        # Empty means "VAT has no forced proxy".  If VAT previously set one,
+        # restore exactly what was present before it did so; otherwise leave
+        # the caller's environment untouched.
+        if _proxy_env_original is None:
+            return
+        for name, value in _proxy_env_original.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        _proxy_env_original = None
 
 
 def _read_custom_prompt_file(prompt_type: str, name: str) -> str:
@@ -98,12 +163,20 @@ class YouTubeDownloaderConfig:
     cookies_file: str = ""                # cookie 文件路径（Netscape 格式），解决 YouTube bot 检测
     remote_components: List[str] = None   # yt-dlp 远程组件列表，如 ["ejs:github"]，解决 JS challenge
     download_delay: float = 0             # 批量处理时视频间的延迟（秒），防止 YouTube 限流。0 表示不延迟
+    min_height: int = 0                   # 可选绝对最低高度；0 表示按源最高可用质量决定
+    require_best_quality: bool = True     # 要求实际文件不低于当前出口可见的最高视频流
+    min_duration_ratio: float = 0.9        # 实际媒体时长最低为源元数据时长的比例
+    duration_tolerance_seconds: int = 30   # 时长门禁允许的绝对误差（秒）
     
     def __post_init__(self):
         if self.subtitle_languages is None:
             self.subtitle_languages = ["ja", "zh", "en"]
         if self.remote_components is None:
             self.remote_components = []
+        if not 0 < float(self.min_duration_ratio) <= 1:
+            raise ValueError("downloader.youtube.min_duration_ratio 必须在 (0, 1] 内")
+        if int(self.duration_tolerance_seconds) < 0:
+            raise ValueError("downloader.youtube.duration_tolerance_seconds 不能为负数")
 
 
 @dataclass
@@ -187,6 +260,7 @@ class SplitConfig:
     chunk_size_sentences: int = 50            # 每块句子数（按原始ASR片段计数）
     chunk_overlap_sentences: int = 5          # 块之间重叠句子数
     chunk_min_threshold: int = 30             # 小于此句子数不分块，直接全文处理
+    chunk_concurrency: int = 3                # 分块断句同时请求数，避免长视频突发 LLM 流量
     
     # LLM 连接覆写（可选，留空则使用全局 llm 配置）
     api_key: str = ""    # 覆写 API Key（支持 ${VAR_NAME} 环境变量）
@@ -195,6 +269,10 @@ class SplitConfig:
     def __post_init__(self):
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
         self.base_url = _resolve_env_var(self.base_url) if self.base_url else ""
+        if self.chunk_concurrency < 1:
+            raise ValueError(
+                f"asr.split.chunk_concurrency 必须 >= 1，得到 {self.chunk_concurrency}"
+            )
 
 
 @dataclass
@@ -542,28 +620,29 @@ class ProxyConfig:
     """
     http_proxy: str  # 全局默认代理地址，空字符串表示不使用代理
     overrides: Dict[str, str] = field(default_factory=dict)  # 各环节代理覆盖
+    candidates: Dict[str, List[str]] = field(default_factory=dict)  # 业务阶段按顺序尝试的候选出口
     
     _initialized: bool = field(default=False, repr=False)
     
     def __post_init__(self):
-        """设置全局代理环境变量（仅 http_proxy，不含各环节覆盖）"""
+        """设置全局代理环境变量（仅 http_proxy，不含各环节覆盖）。
+
+        空字符串表示 VAT 没有强制代理，不等于清空调用方已经设置的
+        ``HTTP_PROXY``/``HTTPS_PROXY``。这样 ``config.yaml`` 未填写代理时，
+        机器级或容器级网络环境仍然可以正常工作。
+        """
         if self._initialized:
             return
         
         logger = logging.getLogger("vat.config")
-        
-        if self.http_proxy:
-            # 设置环境变量（用于 requests、httpx、HuggingFace 等库）
-            os.environ["HTTP_PROXY"] = self.http_proxy
-            os.environ["HTTPS_PROXY"] = self.http_proxy
-            os.environ["http_proxy"] = self.http_proxy
-            os.environ["https_proxy"] = self.http_proxy
-            logger.debug(f"已设置全局代理环境变量: {self.http_proxy}")
+
+        self.http_proxy = _normalize_proxy_value(self.http_proxy)
+        effective_global_proxy = "" if _is_direct_proxy(self.http_proxy) else self.http_proxy
+        _apply_configured_http_proxy(effective_global_proxy)
+        if effective_global_proxy:
+            logger.debug(f"已设置全局代理环境变量: {effective_global_proxy}")
         else:
-            # 清除代理环境变量
-            for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
-                os.environ.pop(var, None)
-            logger.debug("代理未配置，已清除代理环境变量")
+            logger.debug("代理未配置，保留外部 HTTP(S)_PROXY 环境变量")
         
         if self.overrides:
             active = {k: v for k, v in self.overrides.items() if v}
@@ -574,7 +653,9 @@ class ProxyConfig:
     
     def get_proxy(self) -> Optional[str]:
         """获取全局代理地址，空字符串返回 None"""
-        return self.http_proxy if self.http_proxy else None
+        if not self.http_proxy or _is_direct_proxy(self.http_proxy):
+            return None
+        return self.http_proxy
     
     def get_proxy_for(self, stage: str) -> Optional[str]:
         """获取特定环节的代理地址（环节覆盖 > 全局默认）
@@ -586,9 +667,21 @@ class ProxyConfig:
             代理地址字符串，None 表示不使用代理
         """
         override = self.overrides.get(stage, "")
+        if _is_direct_proxy(override):
+            return None
         if override:
             return override
         return self.get_proxy()
+
+    def is_direct_override(self, stage: str) -> bool:
+        """Whether this stage explicitly requests bypassing all proxy sources."""
+        return _is_direct_proxy(self.overrides.get(stage, ""))
+
+    def get_stage_proxy_for_client(self, stage: str) -> Optional[str]:
+        """Preserve explicit direct semantics for clients that inherit env vars."""
+        if self.is_direct_override(stage):
+            return DIRECT_PROXY_SENTINEL
+        return self.get_proxy_for(stage)
 
 
 @dataclass
@@ -606,6 +699,7 @@ class WatchConfig:
     max_new_videos_per_round: int = 0  # 每轮最多提交的新视频数（0=不限制）
     default_concurrency: int = 1       # 提交任务时的默认并发数
     max_retries: int = 3               # 同一视频最大重试次数
+    fetch_upload_dates: bool = False   # Watch 同步时是否逐条补抓日期；默认关闭以避免 PO token 阻塞发现新视频
 
 
 @dataclass
@@ -787,14 +881,31 @@ class Config:
         )
         
         # 代理配置（全局默认 + 各环节独立覆盖，自动设置环境变量）
-        proxy_data = data.get('proxy', {})
+        proxy_data = data.get('proxy') or {}
+        raw_http_proxy = proxy_data.get('http_proxy', '')
+        if raw_http_proxy is None:
+            raw_http_proxy = ''
+        if not isinstance(raw_http_proxy, str):
+            raise ValueError(
+                f"proxy.http_proxy 必须是字符串或空值，得到 {type(raw_http_proxy).__name__}"
+            )
         proxy_overrides = {
-            k: str(v) for k, v in proxy_data.items()
-            if k != 'http_proxy' and isinstance(v, str) and v
+            k: _normalize_proxy_value(v) for k, v in proxy_data.items()
+            if k != 'http_proxy' and isinstance(v, str) and _normalize_proxy_value(v)
         }
+        proxy_candidates = {}
+        raw_candidates = proxy_data.get('candidates') or {}
+        if not isinstance(raw_candidates, dict):
+            raise ValueError("proxy.candidates 必须是映射，例如 {downloader: [http://...]}")
+        for stage, values in raw_candidates.items():
+            if not isinstance(values, list):
+                raise ValueError(f"proxy.candidates.{stage} 必须是列表")
+            normalized = [_normalize_proxy_value(v) for v in values]
+            proxy_candidates[str(stage)] = [v for v in normalized if v]
         proxy = ProxyConfig(
-            http_proxy=proxy_data.get('http_proxy', ''),
+            http_proxy=raw_http_proxy,
             overrides=proxy_overrides,
+            candidates=proxy_candidates,
         )
         
         # Web UI 配置（可选，有默认值）
@@ -812,6 +923,7 @@ class Config:
             max_new_videos_per_round=watch_data.get('max_new_videos_per_round', 0),
             default_concurrency=watch_data.get('default_concurrency', 1),
             max_retries=watch_data.get('max_retries', 3),
+            fetch_upload_dates=watch_data.get('fetch_upload_dates', False),
         )
         
         return cls(
@@ -896,13 +1008,13 @@ class Config:
             return {
                 "api_key": self.asr.split.api_key or global_key,
                 "base_url": self.asr.split.base_url or global_url,
-                "model": self.asr.split.model,
+                "model": self.asr.split.model or self.llm.model,
             }
         elif stage == "translate":
             return {
                 "api_key": self.translator.llm.api_key or global_key,
                 "base_url": self.translator.llm.base_url or global_url,
-                "model": self.translator.llm.model,
+                "model": self.translator.llm.model or self.llm.model,
             }
         elif stage == "optimize":
             # optimize → translator.llm → global
@@ -912,7 +1024,7 @@ class Config:
             return {
                 "api_key": opt.api_key or trans_key,
                 "base_url": opt.base_url or trans_url,
-                "model": opt.model or self.translator.llm.model,
+                "model": opt.model or self.translator.llm.model or self.llm.model,
             }
         else:
             raise ValueError(f"未知的阶段: {stage}，支持: split, translate, optimize")
@@ -933,6 +1045,46 @@ class Config:
             "thread_num": opt.thread_num if opt.thread_num > 0 else parent.thread_num,
         }
 
+    def is_stage_llm_available(self, stage: str) -> bool:
+        """Check availability using the credentials effective for one stage.
+
+        Stage overrides are intentional: a split or metadata-translation
+        endpoint may be configured while the global LLM block is empty.  The
+        old global-only check incorrectly skipped those usable stages.
+        """
+        if stage in {"split", "translate", "optimize"}:
+            credentials = self.get_stage_llm_credentials(stage)
+        elif stage == "video_info_translate":
+            cfg = self.downloader.video_info_translate
+            credentials = {
+                "api_key": cfg.api_key or self.llm.api_key,
+                "base_url": cfg.base_url or self.llm.base_url,
+            }
+        elif stage == "scene_identify":
+            cfg = self.downloader.scene_identify
+            credentials = {
+                "api_key": cfg.api_key or self.llm.api_key,
+                "base_url": cfg.base_url or self.llm.base_url,
+            }
+        else:
+            raise ValueError(
+                f"未知的 LLM 阶段: {stage}，支持 split, translate, optimize, "
+                "video_info_translate, scene_identify"
+            )
+
+        # The runtime LLM client also accepts the standard environment
+        # variables. Treat an env-only setup as available instead of skipping
+        # the stage before the client gets a chance to use it.
+        api_key = credentials.get("api_key", "") or os.getenv("OPENAI_API_KEY", "").strip()
+        base_url = credentials.get("base_url", "") or os.getenv("OPENAI_BASE_URL", "").strip()
+        if base_url:
+            return bool(api_key)
+        if self.llm.provider == "vertex_native":
+            if self.llm.auth_mode == "adc":
+                return self.llm.is_available()
+            return bool(api_key)
+        return False
+
 
     def get_stage_proxy(self, stage: str) -> Optional[str]:
         """获取指定阶段的有效代理地址
@@ -944,6 +1096,7 @@ class Config:
         - optimize:              proxy.optimize → proxy.translate → proxy.llm → proxy.http_proxy
         - scene_identify:        proxy.scene_identify → proxy.llm → proxy.http_proxy
         - video_info_translate:  proxy.video_info_translate → proxy.llm → proxy.http_proxy
+        - uploader:              proxy.uploader → proxy.http_proxy
         
         Args:
             stage: 阶段名称
@@ -953,25 +1106,49 @@ class Config:
         """
         overrides = self.proxy.overrides
         
-        # 各阶段的 fallback 链（从高优先级到低优先级）
-        fallback_chains = {
-            "downloader":            ["downloader"],
-            "split":                 ["split", "llm"],
-            "translate":             ["translate", "llm"],
-            "optimize":              ["optimize", "translate", "llm"],
-            "scene_identify":        ["scene_identify", "llm"],
-            "video_info_translate":  ["video_info_translate", "llm"],
-        }
-        
-        chain = fallback_chains.get(stage, [stage, "llm"])
-        
-        for key in chain:
+        for key in _STAGE_PROXY_FALLBACK_CHAINS.get(stage, [stage, "llm"]):
             value = overrides.get(key, "")
+            if _is_direct_proxy(value):
+                return None
             if value:
                 return value
         
         # 最终回退到全局 http_proxy
+        global_proxy = self.proxy.get_proxy()
+        return None if global_proxy and _is_direct_proxy(global_proxy) else global_proxy
+
+    def get_stage_proxy_for_client(self, stage: str) -> Optional[str]:
+        """Resolve a stage route while preserving explicit direct overrides.
+
+        ``None`` means the client may inherit environment proxies. An explicit
+        direct value anywhere in this stage's fallback chain must instead be
+        represented by the sentinel so httpx/requests can disable trust_env.
+        """
+        overrides = self.proxy.overrides
+        chain = _STAGE_PROXY_FALLBACK_CHAINS.get(stage, [stage, "llm"])
+        for key in chain:
+            value = overrides.get(key, "")
+            if _is_direct_proxy(value):
+                return DIRECT_PROXY_SENTINEL
+            if value:
+                return value
+
+        if _is_direct_proxy(self.proxy.http_proxy):
+            return DIRECT_PROXY_SENTINEL
         return self.proxy.get_proxy()
+
+    def get_stage_proxy_candidates(self, stage: str) -> List[str]:
+        """Return ordered explicit proxy candidates for a network stage."""
+        # An explicit direct override must win over candidate lists as well;
+        # otherwise a stage marked ``direct`` could still send requests through
+        # a downloader candidate configured for a previous environment.
+        if self.get_stage_proxy_for_client(stage) == DIRECT_PROXY_SENTINEL:
+            return []
+        candidates = list(self.proxy.candidates.get(stage, []))
+        if candidates:
+            return candidates
+        resolved = self.get_stage_proxy(stage)
+        return [resolved] if resolved else []
     
     def apply_playlist_prompts(self, playlist_metadata: dict) -> None:
         """应用 playlist 级别的 custom prompt 覆写

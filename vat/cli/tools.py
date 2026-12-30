@@ -199,14 +199,15 @@ def tools():
 @click.option(
     '--kind',
     required=True,
-    type=click.Choice(['llm', 'llm-all', 'ffmpeg', 'whisper', 'video-probe']),
+    type=click.Choice(['llm', 'llm-all', 'network', 'network-all', 'ffmpeg', 'whisper', 'video-probe']),
     help='测试中心任务类型',
 )
 @click.option('--target-id', default='', help='LLM 测试目标 ID')
 @click.option('--video-id', default='', help='视频探测用的视频 ID')
 @click.option('--path', 'probe_path', default='', type=click.Path(), help='视频探测用的文件路径')
+@click.option('--stage', default='', help='网络测试阶段（如 downloader/translate/uploader）')
 @click.pass_context
-def tools_test_center(ctx, kind, target_id, video_id, probe_path):
+def tools_test_center(ctx, kind, target_id, video_id, probe_path, stage):
     """执行测试中心任务（供 WebUI 通过 JobManager 子进程调用）。"""
     from ..web.deps import set_web_config_path
     from ..web.services import test_center as test_center_service
@@ -223,6 +224,14 @@ def tools_test_center(ctx, kind, target_id, video_id, probe_path):
             result = test_center_service.run_llm_connectivity_test(target_id)
         elif kind == 'llm-all':
             result = test_center_service.run_all_llm_connectivity_tests()
+        elif kind == 'network':
+            if not target_id and not probe_path:
+                raise click.ClickException('--target-id 或 --path(URL) 至少填写一个')
+            result = test_center_service.run_network_connectivity_test(
+                target_id, url=probe_path, stage=stage,
+            )
+        elif kind == 'network-all':
+            result = test_center_service.run_all_network_connectivity_tests()
         elif kind == 'ffmpeg':
             result = test_center_service.run_ffmpeg_check()
         elif kind == 'whisper':
@@ -621,7 +630,7 @@ def tools_upload_sync(ctx, playlist, retry_delay):
 def tools_update_info(ctx, playlist, dry_run):
     """批量更新已上传视频的标题和简介（重新渲染模板）"""
     from ..services.playlist_service import PlaylistService
-    from ..uploaders.template import render_upload_metadata
+    from ..uploaders.template import render_upload_metadata, validate_upload_metadata
 
     config, db = _get_config_and_db(ctx)
 
@@ -673,6 +682,10 @@ def tools_update_info(ctx, playlist, dry_run):
                 'uploader_name': pl_upload_config.get('uploader_name', ''),
             }
             rendered = render_upload_metadata(v, templates, playlist_info)
+            try:
+                validate_upload_metadata(rendered, templates, v.id)
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
 
             meta = v.metadata or {}
             translated = meta.get('translated', {})

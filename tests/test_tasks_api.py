@@ -6,8 +6,8 @@ import pytest
 from fastapi import FastAPI
 
 from vat.models import TaskStep
-from vat.web.jobs import JobStatus, WebJob
-from vat.web.routes.tasks import router, get_job_manager, parse_steps
+from vat.web.jobs import JobConflictError, JobStatus, WebJob
+from vat.web.routes.tasks import router, get_job_manager, parse_steps, get_db
 
 
 @pytest.fixture(params=["asyncio"])
@@ -17,7 +17,9 @@ def anyio_backend(request):
 
 @pytest.fixture
 def app():
-    return FastAPI()
+    app = FastAPI()
+    app.dependency_overrides[get_db] = lambda: _FakeDb()
+    return app
 
 
 @pytest.fixture
@@ -110,6 +112,9 @@ class _FakeDb:
     def get_video(self, video_id):
         return self.videos.get(video_id)
 
+    def get_tasks(self, video_id):
+        return []
+
 
 class TestParseSteps:
     def test_parse_steps_expands_groups_and_deduplicates(self):
@@ -163,7 +168,7 @@ class TestExecuteTaskApi:
         assert job_manager.submit_process_calls == []
 
     @pytest.mark.anyio
-    async def test_execute_task_force_invalidates_from_earliest_requested_step(self, app, client, monkeypatch):
+    async def test_execute_task_delegates_force_invalidation_to_cli(self, app, client, monkeypatch):
         job_manager = _FakeJobManager()
         fake_db = _FakeDb()
         app.include_router(router)
@@ -180,11 +185,30 @@ class TestExecuteTaskApi:
             response = await ac.post("/api/tasks/execute", json=payload)
 
         assert response.status_code == 200
-        assert fake_db.invalidate_calls == [
-            ("v1", TaskStep.DOWNLOAD),
-            ("v2", TaskStep.DOWNLOAD),
-        ]
+        assert fake_db.invalidate_calls == []
+        assert job_manager.submit_process_calls[0]['force'] is True
         assert job_manager.submit_process_calls[0]["steps"] == ["translate", "download"]
+
+    @pytest.mark.anyio
+    async def test_execute_task_reports_atomic_conflict_without_mutating_tasks(self, app, client, monkeypatch):
+        job_manager = _FakeJobManager()
+        fake_db = _FakeDb()
+        app.include_router(router)
+        app.dependency_overrides[get_job_manager] = lambda: job_manager
+        monkeypatch.setattr('vat.web.deps.get_db', lambda: fake_db)
+
+        def submit(**kwargs):
+            raise JobConflictError(['v1'])
+
+        monkeypatch.setattr(job_manager, 'submit_process_job', submit)
+        async with client as ac:
+            response = await ac.post('/api/tasks/execute', json={
+                'video_ids': ['v1'], 'steps': ['download'], 'force': True,
+            })
+
+        assert response.status_code == 409
+        assert 'v1' in response.json()['detail']
+        assert fake_db.invalidate_calls == []
 
     @pytest.mark.anyio
     async def test_execute_task_returns_cli_preview_when_requested(self, app, client, monkeypatch):

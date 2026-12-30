@@ -483,11 +483,19 @@
         <div class="bg-white rounded-lg shadow p-6">
             <h3 class="text-sm font-semibold text-gray-500 uppercase mb-3">原始元数据</h3>
             <div class="space-y-2 text-sm">
+                {% if metadata.live_status == 'is_upcoming' %}
+                <div><span class="text-gray-500">直播状态:</span> 未开播</div>
+                {% if release_time %}
+                <div><span class="text-gray-500">预约开播:</span> {{ release_time | format_datetime }}</div>
+                {% endif %}
+                {% elif metadata.live_status == 'is_live' %}
+                <div><span class="text-gray-500">直播状态:</span> 直播中</div>
+                {% endif %}
                 {% if metadata.channel %}
                 <div><span class="text-gray-500">频道:</span> {{ metadata.channel }}</div>
                 {% endif %}
                 {% if metadata.upload_date %}
-                <div><span class="text-gray-500">上传日期:</span> {{ metadata.upload_date }}</div>
+                <div><span class="text-gray-500">上传日期:</span> {{ metadata.upload_date }}{% if metadata.upload_date_interpolated %} (估算){% endif %}</div>
                 {% endif %}
                 {% if metadata.duration %}
                 <div><span class="text-gray-500">时长:</span> {{ metadata.duration | format_duration }}</div>

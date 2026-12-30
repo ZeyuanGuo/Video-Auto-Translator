@@ -364,7 +364,7 @@ else:
 gpu:
   device: "auto"              # "auto" | "cuda:N" | "cpu"
   allow_cpu_fallback: false   # 是否允许 CPU 回退
-  min_free_memory_mb: 2000    # 自动选择时的最小空闲显存
+  min_free_memory_mb: 8000    # 自动选择时的最小空闲显存
 
 asr:
   device: "cuda"              # 已废弃，使用 gpu.device
@@ -372,19 +372,11 @@ asr:
 
 ### 7.2 GPU 选择逻辑
 
-```python
-# 新的 GPU 选择逻辑 (vat/utils/gpu.py)
-if device == "auto":
-    # 自动选择显存占用最低的 GPU
-    gpu_id = select_best_gpu()
-elif device.startswith("cuda:"):
-    # 使用指定 GPU
-    gpu_id = int(device.split(":")[1])
-else:
-    # CPU（不推荐）
-    if not allow_cpu_fallback:
-        raise RuntimeError("GPU 原则：禁止静默回退 CPU")
-```
+`vat/utils/gpu.py` 使用 `nvidia-smi` 获取健康物理 GPU 的显存和 UUID。批量查询因某张卡异常而中断时，逐卡查询其他健康设备；不会把单卡故障当成所有 GPU 都不可用。
+
+自动选择仍按空闲显存门槛和显存占用率进行。`GPUInfo.index` 是物理编号，而 CUDA 可能跳过故障卡、重新排序或受环境变量限制，所以二者不能直接混用。普通 Whisper 模型通过 `get_cuda_device_index()` 按 UUID 映射到当前进程的逻辑编号；分块 worker 通过物理卡 UUID 设置 `CUDA_VISIBLE_DEVICES`，再使用逻辑设备 0。已有可见设备限制通过 `get_visible_gpu_ids()` 解析为物理编号，数字或 UUID 掩码都不会被当成可绕过的提示。
+
+GPU 信息查询和 CUDA 驱动映射失败会明确报错，不会自动切到 CPU。
 
 ### 7.3 GPU 原则（项目强制）
 

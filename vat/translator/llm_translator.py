@@ -225,10 +225,11 @@ class LLMTranslator(BaseTranslator):
             if self.progress_callback:
                 self.progress_callback(msg)
 
-        # 失败容忍：仅容忍偶发网络抖动级别的失败
-        # 阈值：最多容忍 max(2, total*5%) 个批次失败，超过则判定为系统性问题
+        # 失败容忍：仅容忍长视频中不超过 5% 的偶发网络抖动。
+        # 小任务不设置固定的“至少 2 批”宽限，否则 1/1 或 2/2 个请求
+        # 全部失败也会以原文伪装成成功，导致流水线错误地继续上传。
         if failed_optimize_chunks > 0:
-            tolerance = max(2, int(total_chunks * 0.05))
+            tolerance = int(total_chunks * 0.05)
             if failed_optimize_chunks > tolerance:
                 raise RuntimeError(
                     f"优化失败过多: {failed_optimize_chunks}/{total_chunks} 个批次失败"
@@ -590,7 +591,10 @@ class LLMTranslator(BaseTranslator):
                               f"Fix the errors above and output ONLY a valid JSON dictionary with ALL {len(validation_keys)} keys",
                 })
 
-        return last_response_dict
+        raise RuntimeError(
+            f"LLM 在 {self.MAX_STEPS} 次修正后仍未返回符合契约的结果: "
+            f"{last_response_dict!r}"
+        )
 
     def _agent_loop(
         self,
@@ -660,6 +664,15 @@ class LLMTranslator(BaseTranslator):
                         False,
                         f"Key '{key}': missing 'native_translation' field. Found keys: {available_keys}. Must include 'native_translation'.",
                     )
+                if not isinstance(value["native_translation"], str) or not value["native_translation"].strip():
+                    return (
+                        False,
+                        f"Key '{key}': native_translation must be a non-empty string.",
+                    )
+        else:
+            for key, value in response_dict.items():
+                if not isinstance(value, str) or not value.strip():
+                    return (False, f"Key '{key}': value must be a non-empty string.")
 
         return True, ""
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from vat.database import Database
-from vat.models import Video, SourceType
+from vat.models import Video, SourceType, TaskStep, TaskStatus
 from vat.services.bilibili_workflows import replace_video_with_recovery
 
 
@@ -108,5 +108,35 @@ class TestReplaceVideoRecovery:
             assert op["state"] == "verified"
             assert op["last_successful_state"] == "edit_applied"
             assert op["uploaded_filename"] == "uploaded-file-name"
+            assert db.get_task("vid-replace-ok", TaskStep.UPLOAD).status == TaskStatus.COMPLETED
+        finally:
+            os.unlink(db_path)
+
+    def test_reuses_uploaded_filename_after_edit_failure(self, tmp_path):
+        db, db_path = _make_db()
+        try:
+            video = Video(
+                id="vid-replace-resume",
+                source_type=SourceType.YOUTUBE,
+                source_url="https://youtube.com/watch?v=vid-replace-resume",
+                title="Video",
+                metadata={"bilibili_aid": 67890},
+            )
+            db.add_video(video)
+            new_video = tmp_path / "replacement.mp4"
+            new_video.write_bytes(b"00")
+
+            first_uploader = _FakeUploader(edit_ok=False)
+            first = replace_video_with_recovery(db, first_uploader, 67890, new_video)
+            assert first["success"] is False
+
+            second_uploader = _FakeUploader(edit_ok=True)
+            second = replace_video_with_recovery(db, second_uploader, 67890, new_video)
+
+            assert second["success"] is True
+            assert db.get_task("vid-replace-resume", TaskStep.UPLOAD).status == TaskStatus.COMPLETED
+            assert first_uploader.upload_calls == [(str(new_video), {"title": "P1", "desc": "分P简介", "filename": "oldfile"})]
+            assert second_uploader.upload_calls == []
+            assert second_uploader.edit_calls[0]["new_filename"] == "uploaded-file-name"
         finally:
             os.unlink(db_path)

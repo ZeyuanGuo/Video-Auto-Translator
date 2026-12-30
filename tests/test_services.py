@@ -143,6 +143,44 @@ class TestPlaylistProgress:
 
 class TestBilibiliSupport:
 
+    def test_resolve_video_file_prefers_configured_container(self, tmp_path):
+        from vat.services.bilibili_support import resolve_video_file
+
+        video_dir = tmp_path / "video"
+        video_dir.mkdir()
+        old_mp4 = video_dir / "final.mp4"
+        current_mkv = video_dir / "final.mkv"
+        old_mp4.write_bytes(b"old")
+        current_mkv.write_bytes(b"current")
+        video = SimpleNamespace(id="video", output_dir=str(video_dir))
+        config = SimpleNamespace(
+            storage=SimpleNamespace(output_dir=str(tmp_path)),
+            embedder=SimpleNamespace(output_container="mkv"),
+        )
+
+        assert resolve_video_file(video, config) == current_mkv
+
+    def test_build_bilibili_uploader_passes_client_route(self, monkeypatch):
+        from vat.services.bilibili_support import build_bilibili_uploader
+
+        fake_config = SimpleNamespace(
+            uploader=SimpleNamespace(bilibili=SimpleNamespace(
+                cookies_file="cookies.json", upload_interval=0,
+            )),
+            storage=SimpleNamespace(database_path="/tmp/vat.db"),
+            concurrency=SimpleNamespace(max_concurrent_uploads=1),
+            get_stage_proxy_for_client=lambda stage: "__VAT_DIRECT__",
+        )
+        calls = []
+        monkeypatch.setattr(
+            "vat.services.bilibili_support.BilibiliUploader",
+            lambda **kwargs: calls.append(kwargs) or kwargs,
+        )
+
+        build_bilibili_uploader(fake_config, project_root=Path("/repo"))
+
+        assert calls[0]["proxy"] == "__VAT_DIRECT__"
+
     def test_build_bilibili_uploader_preserves_read_only_and_upload_modes(self, monkeypatch):
         from vat.services.bilibili_support import build_bilibili_uploader
 
@@ -459,6 +497,38 @@ class TestSyncPlaylistContracts:
         assert plan["new_video_candidates"]["vid_new"]["playlist_index"] == 2
         assert plan["new_video_candidates"]["vid_new"]["existing_video"] is None
 
+    def test_watch_sync_refreshes_stale_live_state_without_fetching_all_new_metadata(self, db):
+        _setup_playlist(db, "PL_ACTIVE_REFRESH")
+        _add_pl_video(db, "vid_live", playlist_id="PL_ACTIVE_REFRESH", index=1)
+        _add_pl_video(db, "vid_complete", playlist_id="PL_ACTIVE_REFRESH", index=2)
+        db.update_video("vid_live", metadata={
+            "upload_date": "20260405",
+            "duration": 0,
+            "live_status": "is_live",
+            "thumbnail": "thumb.jpg",
+        })
+        db.update_video("vid_complete", metadata={
+            "upload_date": "20260404",
+            "duration": 120,
+            "thumbnail": "thumb.jpg",
+        })
+
+        service = PlaylistService(db)
+        plan = service._plan_sync_candidates(
+            playlist_id="PL_ACTIVE_REFRESH",
+            entries=[
+                {"id": "vid_live", "title": "Live"},
+                {"id": "vid_complete", "title": "Complete"},
+                {"id": "vid_new", "title": "New"},
+            ],
+            auto_add_videos=True,
+            fetch_upload_dates=False,
+            callback=lambda _msg: None,
+        )
+
+        assert plan["videos_needing_refresh"] == ["vid_live"]
+        assert plan["videos_to_fetch"] == ["vid_live"]
+
     def test_plan_sync_membership_candidates_separates_existing_and_new_entries(self, db):
         _setup_playlist(db, "PL_MEMBER_PLAN")
         _add_pl_video(db, "vid_existing", playlist_id="PL_MEMBER_PLAN", index=7)
@@ -488,6 +558,7 @@ class TestSyncPlaylistContracts:
         assert planned == {
             "total_videos": 5,
             "new_videos": ["vid_reused", "vid_new"],
+            "watch_new_videos": [],
             "existing_videos": ["vid_existing"],
             "new_video_candidates": {
                 "vid_reused": {
@@ -503,6 +574,141 @@ class TestSyncPlaylistContracts:
             },
             "existing_playlist_updates": [("vid_existing", 1)],
         }
+
+    def test_plan_sync_marks_only_entries_before_known_high_water_for_watch(self, db):
+        _setup_playlist(db, "PL_WATCH_HIGH_WATER")
+        _add_pl_video(db, "vid_known", playlist_id="PL_WATCH_HIGH_WATER", index=1)
+        service = PlaylistService(db)
+
+        planned = service._plan_sync_membership_candidates(
+            playlist_id="PL_WATCH_HIGH_WATER",
+            entries=[
+                {"id": "vid_latest_a", "title": "New A", "availability": "public"},
+                {"id": "vid_latest_b", "title": "New B", "availability": "public"},
+                {"id": "vid_known", "title": "Previously known"},
+                {"id": "vid_backfill", "title": "Older entry"},
+            ],
+            auto_add_videos=True,
+        )
+
+        assert planned["new_videos"] == ["vid_latest_a", "vid_latest_b", "vid_backfill"]
+        assert planned["watch_new_videos"] == ["vid_latest_a", "vid_latest_b"]
+
+    def test_plan_sync_watch_high_water_skips_known_pinned_active_events(self, db):
+        playlist_id = "PL_WATCH_PINNED"
+        _setup_playlist(db, playlist_id)
+        known_statuses = {
+            "vid_upcoming_entry": "not_live",
+            "vid_live_entry": "was_live",
+            "vid_upcoming_db": "is_upcoming",
+            "vid_live_db": "is_live",
+            "vid_known_vod": "is_upcoming",
+        }
+        for index, (video_id, status) in enumerate(known_statuses.items(), start=1):
+            _add_pl_video(db, video_id, playlist_id=playlist_id, index=index)
+            db.update_video(video_id, metadata={"live_status": status})
+
+        planned = PlaylistService(db)._plan_sync_membership_candidates(
+            playlist_id=playlist_id,
+            entries=[
+                {"id": "vid_upcoming_entry", "live_status": "is_upcoming"},
+                {"id": "vid_live_entry", "live_status": "is_live"},
+                {"id": "vid_upcoming_db"},
+                {"id": "vid_live_db"},
+                {"id": "vid_new_vod", "live_status": "not_live"},
+                {"id": "vid_known_vod", "live_status": "not_live"},
+                {"id": "vid_historical", "live_status": "was_live"},
+            ],
+            auto_add_videos=True,
+        )
+
+        assert planned["new_videos"] == ["vid_new_vod", "vid_historical"]
+        assert planned["watch_new_videos"] == ["vid_new_vod"]
+        assert planned["existing_videos"] == list(known_statuses)
+        assert planned["existing_playlist_updates"] == [
+            ("vid_upcoming_entry", 1), ("vid_live_entry", 2),
+            ("vid_upcoming_db", 3), ("vid_live_db", 4), ("vid_known_vod", 6),
+        ]
+
+    @pytest.mark.parametrize("live_status", ["was_live", "not_live"])
+    def test_plan_sync_watch_high_water_uses_current_completed_event_status(self, db, live_status):
+        playlist_id = "PL_WATCH_COMPLETED_EVENT"
+        _setup_playlist(db, playlist_id)
+        _add_pl_video(db, "vid_known_event", playlist_id=playlist_id)
+        db.update_video("vid_known_event", metadata={"live_status": "is_upcoming"})
+
+        planned = PlaylistService(db)._plan_sync_membership_candidates(
+            playlist_id=playlist_id,
+            entries=[
+                {"id": "vid_newest"},
+                {"id": "vid_known_event", "live_status": live_status},
+                {"id": "vid_historical"},
+            ],
+            auto_add_videos=True,
+        )
+
+        assert planned["new_videos"] == ["vid_newest", "vid_historical"]
+        assert planned["watch_new_videos"] == ["vid_newest"]
+
+    @pytest.mark.parametrize("live_status", ["was_live", "not_live"])
+    def test_plan_sync_watch_high_water_uses_stored_completed_event_status(self, db, live_status):
+        playlist_id = "PL_WATCH_STORED_EVENT"
+        _setup_playlist(db, playlist_id)
+        _add_pl_video(db, "vid_known_event", playlist_id=playlist_id)
+        db.update_video("vid_known_event", metadata={"live_status": live_status})
+
+        planned = PlaylistService(db)._plan_sync_membership_candidates(
+            playlist_id=playlist_id,
+            entries=[
+                {"id": "vid_newest"},
+                {"id": "vid_known_event"},
+                {"id": "vid_historical"},
+            ],
+            auto_add_videos=True,
+        )
+
+        assert planned["watch_new_videos"] == ["vid_newest"]
+
+    def test_plan_sync_first_import_establishes_baseline_without_watch_candidates(self, db):
+        playlist_id = "PL_WATCH_FIRST_IMPORT"
+        _setup_playlist(db, playlist_id)
+
+        planned = PlaylistService(db)._plan_sync_membership_candidates(
+            playlist_id=playlist_id,
+            entries=[
+                {"id": "vid_upcoming", "live_status": "is_upcoming"},
+                {"id": "vid_vod", "live_status": "not_live"},
+                {"id": "vid_historical", "live_status": "was_live"},
+            ],
+            auto_add_videos=True,
+        )
+
+        assert planned["new_videos"] == ["vid_upcoming", "vid_vod", "vid_historical"]
+        assert planned["watch_new_videos"] == []
+
+    def test_plan_sync_membership_candidates_excludes_explicitly_restricted_entries(self, db):
+        _setup_playlist(db, "PL_RESTRICTED_PLAN")
+        service = PlaylistService(db)
+        entries = [
+            {"id": "vid_subscriber", "title": "Ordinary title", "availability": "subscriber_only"},
+            {"id": "vid_private", "title": "Private", "availability": "private"},
+            {"id": "vid_member_title", "title": "【メン限】配信", "availability": None},
+            {"id": "vid_public", "title": "Public", "availability": "public"},
+            {"id": "vid_unlisted", "title": "Unlisted", "availability": "unlisted"},
+            {"id": "vid_unknown", "title": "Unknown access", "availability": None},
+        ]
+
+        planned = service._plan_sync_membership_candidates(
+            playlist_id="PL_RESTRICTED_PLAN",
+            entries=entries,
+            auto_add_videos=True,
+        )
+
+        assert planned["total_videos"] == 6
+        assert planned["new_videos"] == ["vid_public", "vid_unlisted", "vid_unknown"]
+        assert [planned["new_video_candidates"][vid]["playlist_index"] for vid in planned["new_videos"]] == [4, 5, 6]
+        assert db.get_video_playlists("vid_subscriber") == []
+        assert db.get_video_playlists("vid_member_title") == []
 
     def test_plan_sync_membership_candidates_skips_db_lookup_when_auto_add_disabled(self, db):
         _setup_playlist(db, "PL_MEMBER_NOADD")
@@ -751,6 +957,7 @@ class TestSyncPlaylistContracts:
         sync_plan = {
             "total_videos": 3,
             "new_videos": ["vid_new"],
+            "watch_new_videos": ["vid_new"],
             "existing_videos": ["vid_existing"],
             "new_video_candidates": {"vid_new": {"playlist_index": 2}},
             "existing_playlist_updates": [("vid_existing", 1)],
@@ -783,6 +990,7 @@ class TestSyncPlaylistContracts:
             existing_videos=["vid_existing"],
             new_video_candidates={"vid_new": {"playlist_index": 2}},
             existing_playlist_updates=[("vid_existing", 1)],
+            watch_new_videos=["vid_new"],
             should_apply_fetch_results=False,
             pruned_stale_existing_videos=set(),
             fetch_results=[],
@@ -795,6 +1003,7 @@ class TestSyncPlaylistContracts:
         sync_plan = {
             "total_videos": 4,
             "new_videos": ["vid_new_ok", "vid_new_skip"],
+            "watch_new_videos": ["vid_new_ok", "vid_new_skip"],
             "existing_videos": ["vid_existing_ok", "vid_existing_stale"],
             "new_video_candidates": {
                 "vid_new_ok": {"playlist_index": 2},
@@ -839,6 +1048,7 @@ class TestSyncPlaylistContracts:
             existing_videos=["vid_existing_ok"],
             new_video_candidates={"vid_new_ok": {"playlist_index": 2}},
             existing_playlist_updates=[("vid_existing_ok", 1)],
+            watch_new_videos=["vid_new_ok"],
             should_apply_fetch_results=True,
             pruned_stale_existing_videos={"vid_existing_stale"},
             fetch_results=[("vid_new_ok", VideoInfoResult(status="ok", info={"upload_date": "20250101"}))],
@@ -856,6 +1066,22 @@ class TestSyncPlaylistContracts:
         )
 
         assert db.get_playlist_video_info("PL_PERSIST_EXISTING", "vid_existing")["playlist_index"] == 2
+
+    def test_update_existing_sync_members_uses_one_batch_transaction(self, db):
+        _setup_playlist(db, "PL_PERSIST_BATCH")
+        _add_pl_video(db, "vid_a", playlist_id="PL_PERSIST_BATCH", index=9)
+        _add_pl_video(db, "vid_b", playlist_id="PL_PERSIST_BATCH", index=10)
+        service = PlaylistService(db)
+
+        with patch.object(db, "update_videos_playlist_info_batch", wraps=db.update_videos_playlist_info_batch) as batch:
+            service._update_existing_sync_members(
+                playlist_id="PL_PERSIST_BATCH",
+                existing_playlist_updates=[("vid_a", 1), ("vid_b", 2)],
+            )
+
+        batch.assert_called_once_with("PL_PERSIST_BATCH", [("vid_a", 1), ("vid_b", 2)])
+        assert db.get_playlist_video_info("PL_PERSIST_BATCH", "vid_a")["playlist_index"] == 1
+        assert db.get_playlist_video_info("PL_PERSIST_BATCH", "vid_b")["playlist_index"] == 2
 
     def test_persist_new_sync_members_reuses_existing_and_creates_new(self, db):
         _setup_playlist(db, "PL_PERSIST_NEW")
@@ -1104,6 +1330,27 @@ class TestSyncPlaylistContracts:
         ])]
         assert messages == ["处理无法获取日期的视频...", "发布日期获取完成"]
 
+    def test_successful_live_state_refresh_does_not_require_upload_date(self, db, monkeypatch):
+        _setup_playlist(db, 'PL_STATE')
+        _add_pl_video(db, 'live', playlist_id='PL_STATE')
+        db.update_video('live', metadata={'live_status': 'is_upcoming', 'duration': 0})
+        service = PlaylistService(db)
+        monkeypatch.setattr(service, '_submit_translate_task', lambda *_args: None)
+        service._apply_fetch_results(
+            playlist_id='PL_STATE',
+            pruned_stale_existing_videos=set(),
+            fetch_results=[('live', VideoInfoResult(status='ok', info={
+                'title': 'Replay', 'live_status': 'post_live', 'duration': 123,
+                'release_timestamp': 1791543600,
+            }))],
+            callback=lambda _message: None,
+        )
+
+        metadata = db.get_video('live').metadata
+        assert metadata['live_status'] == 'post_live'
+        assert metadata['duration'] == 123
+        assert metadata['release_timestamp'] == 1791543600
+
     def test_finalize_sync_playlist_updates_snapshot_and_returns_result(self, db, monkeypatch):
         _setup_playlist(db, "PL_FINALIZE")
         _add_pl_video(db, "vid_old", playlist_id="PL_FINALIZE", index=3)
@@ -1124,6 +1371,7 @@ class TestSyncPlaylistContracts:
             total_videos=3,
             new_videos=["vid_new"],
             existing_videos=["vid_old"],
+            watch_new_videos=["vid_new"],
             callback=messages.append,
         )
 
@@ -1140,8 +1388,10 @@ class TestSyncPlaylistContracts:
         assert result.new_videos == ["vid_new"]
         assert result.existing_videos == ["vid_old"]
         assert result.total_videos == 3
+        assert result.watch_new_videos == ["vid_new"]
 
     def test_commit_sync_playlist_flow_persists_applies_and_finalizes(self, db, monkeypatch):
+        _setup_playlist(db, 'PL_COMMIT')
         service = PlaylistService(db)
         calls = []
         expected_result = object()
@@ -1151,6 +1401,7 @@ class TestSyncPlaylistContracts:
             existing_videos=["vid_old"],
             new_video_candidates={"vid_new": {"playlist_index": 2}},
             existing_playlist_updates=[("vid_old", 1)],
+            watch_new_videos=["vid_new"],
             should_apply_fetch_results=True,
             pruned_stale_existing_videos={"vid_stale"},
             fetch_results=[("vid_new", VideoInfoResult(status="ok", info={"upload_date": "20250101"}))],
@@ -1213,6 +1464,7 @@ class TestSyncPlaylistContracts:
                     "total_videos": 3,
                     "new_videos": ["vid_new"],
                     "existing_videos": ["vid_old"],
+                    "watch_new_videos": ["vid_new"],
                     "callback": calls[2][1]["callback"],
                 },
             ),
@@ -1228,6 +1480,7 @@ class TestSyncPlaylistContracts:
             existing_videos=["vid_old"],
             new_video_candidates={},
             existing_playlist_updates=[("vid_old", 1)],
+            watch_new_videos=[],
             should_apply_fetch_results=False,
             pruned_stale_existing_videos=set(),
             fetch_results=[],
@@ -2019,6 +2272,30 @@ class TestPlaylistRecoveryHelpers:
         assert "unavailable" not in target.metadata
         assert "unavailable_reason" not in target.metadata
         assert any("获取失败" in msg for msg in messages)
+
+    def test_process_failed_fetches_marks_upcoming_state(self, db):
+        _setup_playlist(db, "PL_UPCOMING")
+        _add_pl_video(db, "v_upcoming", playlist_id="PL_UPCOMING", index=1)
+        db.update_video("v_upcoming", metadata={"upload_date": "20260404"})
+
+        service = PlaylistService(db)
+        messages = []
+
+        class _Result:
+            ok = False
+            is_unavailable = False
+            upload_date = None
+            error_message = "upcoming: This live event will begin in 327 days"
+
+        service._process_failed_fetches(
+            "PL_UPCOMING",
+            [("v_upcoming", _Result())],
+            messages.append,
+        )
+
+        target = db.get_video("v_upcoming")
+        assert target.metadata["live_status"] == "is_upcoming"
+        assert "unavailable" not in target.metadata
 
 
 class TestSubmitTranslateTaskContracts:

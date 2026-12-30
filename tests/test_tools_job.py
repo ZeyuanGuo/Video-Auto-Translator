@@ -122,6 +122,23 @@ class TestBuildToolsCommand(TestCase):
         self.assertIn('--target-id', cmd)
         self.assertIn('translate', cmd)
 
+    def test_test_center_network_command_forwards_custom_url(self):
+        cmd = JobManager._build_tools_command(
+            'test-center',
+            {
+                'kind': 'network',
+                'target_id': 'custom',
+                'url': 'https://example.com/robots.txt',
+                'stage': 'downloader',
+            },
+        )
+        self.assertIn('--target-id', cmd)
+        self.assertIn('custom', cmd)
+        self.assertIn('--path', cmd)
+        self.assertIn('https://example.com/robots.txt', cmd)
+        self.assertIn('--stage', cmd)
+        self.assertIn('downloader', cmd)
+
     def test_replace_videos_command_skip_verified(self):
         cmd = JobManager._build_tools_command(
             'replace-videos',

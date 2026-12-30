@@ -43,6 +43,10 @@ setup(
             "resources/subtitle_style/*.txt",
             # Web 模板
             "web/templates/*.html",
+            # 本地 Web 运行时依赖
+            "web/static/vendor/*.js",
+            "web/static/vendor/*.css",
+            "web/static/vendor/*.md",
         ],
     },
     classifiers=[

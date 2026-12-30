@@ -4,6 +4,7 @@ VAT Web UI - FastAPI 应用
 简单的视频管理界面，用于查看视频列表和任务状态
 """
 import json
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -23,9 +24,18 @@ from vat.web.jobs import JobStatus
 from vat.web.routes import videos_router, playlists_router, tasks_router, files_router, prompts_router, bilibili_router, watch_router, database_router, test_center_router
 from vat.web.routes.tasks import get_job_manager
 
+logger = logging.getLogger(__name__)
+
 @asynccontextmanager
 async def app_lifespan(_app: FastAPI):
     """FastAPI lifespan 钩子：替代已弃用的 on_event('startup')"""
+    # Web 进程可能在 CLI/job 进程异常退出后重新启动；先收敛孤儿
+    # running task，避免首页和 Watch 永久把它们当作活跃任务。
+    try:
+        get_job_manager().cleanup_all_orphaned_running_tasks()
+    except Exception:
+        # 清理失败不应阻止 Web UI 启动，后续任务页仍会再次尝试清理。
+        logger.exception("Web 启动时清理孤儿任务失败")
     yield
 
 
@@ -80,6 +90,10 @@ app.include_router(bilibili_router)
 app.include_router(watch_router)
 app.include_router(database_router)
 app.include_router(test_center_router)
+
+# Keep core Alpine interactions available when external CDNs are unreachable.
+static_dir = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
 # 模板目录
 templates_dir = Path(__file__).parent / "templates"
@@ -400,6 +414,10 @@ async def video_detail(request: Request, video_id: str, from_playlist: Optional[
         "translated_info": translated_info,
         "task_timeline": task_timeline,
         "metadata": video.metadata,
+        "release_time": (
+            datetime.fromtimestamp(video.metadata['release_timestamp'])
+            if (video.metadata or {}).get('release_timestamp') else None
+        ),
         "files": files_list,
         "playlist_id": from_playlist or (db.get_video_playlists(video_id) or [None])[0],
         "from_playlist": bool(from_playlist),
@@ -576,6 +594,11 @@ async def playlist_detail_page(
             "progress": vp["progress"],
             "upload_date": metadata.get("upload_date", ""),
             "upload_date_interpolated": metadata.get("upload_date_interpolated", False),
+            "live_status": metadata.get("live_status"),
+            "release_time": (
+                datetime.fromtimestamp(metadata['release_timestamp'])
+                if metadata.get('release_timestamp') else None
+            ),
             "unavailable": metadata.get("unavailable", False),
             "duration": duration,
             "duration_formatted": duration_formatted,

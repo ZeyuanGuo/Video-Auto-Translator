@@ -365,15 +365,9 @@ def resolve_gpu_device(
 
 ### 8.2 多 GPU 并行
 
-```python
-# scheduler.py
-if use_multi_gpu:
-    # 按 GPU 分配任务
-    gpu_count = len(gpu_ids) if gpu_ids else torch.cuda.device_count()
-    for i, video_id in enumerate(video_ids):
-        gpu_id = gpu_ids[i % gpu_count] if gpu_ids else i % gpu_count
-        # 在指定 GPU 上执行
-```
+`concurrency.gpu_devices` 和调度器内部的 `gpu_id` 使用物理 GPU 编号。多 GPU 调度先与健康且 CUDA 可见的物理设备取交集，再分配视频；配置中全部设备不可用时直接报错。
+
+worker 使用 `spawn` 启动，避免继承父进程已经初始化的 CUDA 状态。新进程在驱动初始化前按物理卡 UUID 设置可见范围。单 GPU 调度和单视频执行保留显式父进程掩码；没有掩码时，在 CUDA 初始化前设置 UUID。驱动已初始化后不再尝试修改掩码，以免实际设备与调度记录不一致。
 
 ### 8.3 GPU 原则
 
@@ -486,4 +480,4 @@ CLI `process` 命令采用"失败放队尾"策略：首轮处理全部视频后�
 
 ### 13.2 ASR 空输出处理（no_speech）
 
-PV/纯音乐等无人声视频，Whisper 输出为空时不再报错，而是在 `video.metadata` 中标记 `no_speech=True`，后续阶段（split/optimize/translate/embed）检测到该标记后自动跳过。embed 阶段会直接复制原视频作为 `final.mp4`。实现位置：`vat/pipeline/executor.py` `_is_no_speech()` 及各阶段方法开头的检查。
+PV/纯音乐等无人声视频，Whisper 输出为空时不再报错，而是在 `video.metadata` 中标记 `no_speech=True`，后续阶段（split/optimize/translate/embed）检测到该标记后自动跳过。embed 阶段会按 `embedder.output_container` 原子复制原视频作为 `final.<container>`。实现位置：`vat/pipeline/executor.py` `_is_no_speech()` 及各阶段方法开头的检查。

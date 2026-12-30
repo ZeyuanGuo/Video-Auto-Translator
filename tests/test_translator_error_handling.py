@@ -241,3 +241,16 @@ class TestOptimizeChunkFailFast:
             mock_llm.side_effect = _make_auth_error()
             with pytest.raises(RuntimeError, match="优化 API 不可用"):
                 translator._optimize_chunk(chunk)
+
+
+class TestOptimizeBatchFailureBudget:
+    """短字幕不能把全量优化失败伪装成成功。"""
+
+    def test_single_failed_batch_is_not_tolerated(self, translator, tmp_path):
+        from vat.asr.asr_data import ASRData, ASRDataSeg
+
+        translator.output_dir = tmp_path
+        data = ASRData([ASRDataSeg("テスト", 0, 100)])
+        with patch.object(translator, "_optimize_chunk", side_effect=RuntimeError("API down")):
+            with pytest.raises(RuntimeError, match="优化失败过多"):
+                translator._optimize_subtitle(data)

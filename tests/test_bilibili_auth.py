@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from vat.config import DIRECT_PROXY_SENTINEL
 from vat.uploaders.bilibili import BilibiliUploader
 
 
@@ -19,6 +20,7 @@ class _Session:
     def __init__(self):
         self.cookies = _CookieJar()
         self.headers = {}
+        self.proxies = {}
         self.trust_env = True
 
 
@@ -83,4 +85,30 @@ class TestAuthenticatedSessionContracts:
         assert "user-agent" in session.headers
         assert session.headers["referer"] == "https://member.bilibili.com/"
         assert session.headers["origin"] == "https://member.bilibili.com"
-        assert session.trust_env is False
+        # None means no stage override: requests must inherit the host env.
+        assert session.trust_env is True
+
+    @pytest.mark.parametrize(
+        ("proxy", "trust_env", "proxies"),
+        [
+            (None, True, {}),
+            (DIRECT_PROXY_SENTINEL, False, {}),
+            ("http://proxy.example:8080", False, {
+                "http": "http://proxy.example:8080",
+                "https": "http://proxy.example:8080",
+            }),
+        ],
+    )
+    def test_authenticated_session_preserves_route_contract(
+        self, tmp_path, monkeypatch, proxy, trust_env, proxies
+    ):
+        uploader = BilibiliUploader.__new__(BilibiliUploader)
+        uploader.cookie_data = {}
+        uploader.proxy = proxy
+        uploader._load_cookie = lambda: None
+        monkeypatch.setattr("requests.Session", _Session)
+
+        session = uploader._get_authenticated_session()
+
+        assert session.trust_env is trust_env
+        assert getattr(session, "proxies", {}) == proxies

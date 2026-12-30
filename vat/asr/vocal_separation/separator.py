@@ -88,6 +88,8 @@ class VocalSeparator:
         model_filename: str = "vocal_separator/model.ckpt",
         device: str = "auto",
         chunk_size: Optional[int] = None,
+        proxy: Optional[str] = None,
+        trust_env: bool = True,
     ):
         """
         初始化人声分离器
@@ -110,6 +112,8 @@ class VocalSeparator:
         self.models_dir = Path(models_dir)
         self.model_path = self.models_dir / model_filename
         self.chunk_size = chunk_size or DEFAULT_MODEL_CONFIG['inference']['chunk_size']
+        self.proxy = proxy or ""
+        self.trust_env = bool(trust_env)
         
         # 解析设备
         self._device = self._resolve_device(device)
@@ -129,38 +133,15 @@ class VocalSeparator:
         2. device="auto"时自动选择最优GPU
         3. 支持显式指定cuda:N或cpu
         """
-        # 检查外部CUDA_VISIBLE_DEVICES设置
-        external_cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if external_cuda_devices is not None and external_cuda_devices != "":
-            if torch.cuda.is_available():
-                logger.info(f"VocalSeparator 使用外部指定的 GPU (CUDA_VISIBLE_DEVICES={external_cuda_devices})")
-                return torch.device("cuda:0")  # 由CUDA_VISIBLE_DEVICES控制实际GPU
-            else:
-                logger.warning("CUDA_VISIBLE_DEVICES 已设置但 CUDA 不可用，回退到 CPU")
-                return torch.device("cpu")
-        
-        if device == "auto":
-            if torch.cuda.is_available():
-                # 使用统一的GPU选择逻辑
-                try:
-                    from vat.utils.gpu import select_best_gpu
-                    gpu_id = select_best_gpu(min_free_memory_mb=4000)  # 人声分离约需4GB
-                    if gpu_id is not None:
-                        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-                        logger.info(f"VocalSeparator 自动选择 GPU {gpu_id}")
-                        return torch.device("cuda:0")
-                except Exception as e:
-                    logger.warning(f"GPU 自动选择失败: {e}，使用 cuda:0")
-                return torch.device("cuda:0")
-            else:
-                logger.warning("CUDA 不可用，使用 CPU 模式（性能会显著下降）")
-                return torch.device("cpu")
-        elif device.startswith("cuda"):
-            if not torch.cuda.is_available():
-                raise RuntimeError("请求 CUDA 设备但 CUDA 不可用")
-            return torch.device(device)
-        else:
+        if device == "cpu":
             return torch.device("cpu")
+        from vat.utils.gpu import resolve_gpu_device, get_cuda_device_index
+        _, physical_id = resolve_gpu_device(
+            device, allow_cpu_fallback=False, min_free_memory_mb=4000
+        )
+        logical_id = get_cuda_device_index(physical_id)
+        logger.info("VocalSeparator 使用 GPU %s (physical=%s)", logical_id, physical_id)
+        return torch.device(f"cuda:{logical_id}")
     
     def _download_model(self) -> bool:
         """
@@ -172,7 +153,6 @@ class VocalSeparator:
             是否下载成功
         """
         import urllib.request
-        import ssl
         
         # 确保目录存在
         self.model_path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,30 +162,20 @@ class VocalSeparator:
         logger.info(f"  目标: {self.model_path}")
         
         try:
-            # 获取代理设置
-            proxy_url = None
-            try:
-                from vat.config import load_config
-                config = load_config()
-                if hasattr(config, 'proxy') and config.proxy:
-                    proxy_url = config.proxy.http_proxy or config.proxy.https_proxy
-            except Exception:
-                pass
-            
-            # 也检查环境变量
-            if not proxy_url:
-                proxy_url = os.environ.get('HTTP_PROXY') or os.environ.get('HTTPS_PROXY') or \
-                           os.environ.get('http_proxy') or os.environ.get('https_proxy')
-            
-            # 配置代理
+            # 只构造本地 opener，绝不 install_opener 污染进程内其它阶段。
+            proxy_url = self.proxy.strip()
             if proxy_url:
-                logger.info(f"  使用代理: {proxy_url}")
+                logger.info("  使用配置代理下载模型")
                 proxy_handler = urllib.request.ProxyHandler({
                     'http': proxy_url,
                     'https': proxy_url,
                 })
-                opener = urllib.request.build_opener(proxy_handler)
-                urllib.request.install_opener(opener)
+            elif not self.trust_env:
+                logger.info("  使用显式直连下载模型")
+                proxy_handler = urllib.request.ProxyHandler({})
+            else:
+                proxy_handler = urllib.request.ProxyHandler()
+            opener = urllib.request.build_opener(proxy_handler)
             
             # 创建请求
             request = urllib.request.Request(
@@ -216,7 +186,7 @@ class VocalSeparator:
             # 下载文件（带进度显示）
             temp_path = self.model_path.with_suffix('.tmp')
             
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with opener.open(request, timeout=300) as response:
                 total_size = int(response.headers.get('Content-Length', 0))
                 downloaded = 0
                 chunk_size = 1024 * 1024  # 1MB
@@ -232,6 +202,13 @@ class VocalSeparator:
                         if total_size > 0:
                             progress = (downloaded / total_size) * 100
                             logger.info(f"  下载进度: {progress:.1f}% ({downloaded / 1024 / 1024:.1f}MB / {total_size / 1024 / 1024:.1f}MB)")
+
+            if downloaded <= 0:
+                raise RuntimeError("模型下载返回空文件")
+            if total_size > 0 and downloaded != total_size:
+                raise RuntimeError(
+                    f"模型下载不完整: {downloaded} / {total_size} bytes"
+                )
             
             # 下载完成，重命名
             temp_path.rename(self.model_path)
@@ -240,7 +217,7 @@ class VocalSeparator:
             
         except Exception as e:
             logger.error(f"模型下载失败: {e}")
-            if temp_path.exists():
+            if 'temp_path' in locals() and temp_path.exists():
                 temp_path.unlink()
             return False
     

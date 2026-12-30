@@ -4,6 +4,9 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+import requests
+
 from vat.downloaders.base import BaseDownloader
 from vat.downloaders.direct_url import DirectURLDownloader
 from vat.downloaders.local import LocalImporter, generate_content_based_id
@@ -54,6 +57,165 @@ class TestDirectUrlHelpers:
     def test_title_from_url_returns_empty_for_generic_name(self):
         assert DirectURLDownloader._title_from_url("https://cdn.example.com/download") == ""
 
+    def test_download_requires_shared_lock_database(self, tmp_path):
+        downloader = DirectURLDownloader()
+
+        with pytest.raises(RuntimeError, match="lock_db_path"):
+            downloader.download("https://cdn.example.com/video.mp4", tmp_path)
+
+    def test_download_writes_part_then_atomically_replaces_output(self, tmp_path, monkeypatch):
+        class _Response:
+            headers = {"content-type": "video/mp4", "content-length": "6"}
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                assert chunk_size == 65536
+                return [b"abc", b"123"]
+
+            def close(self):
+                return None
+
+        class _Lock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr("vat.downloaders.direct_url.resource_lock", lambda **kwargs: _Lock())
+        class _Session:
+            trust_env = True
+            proxies = {}
+
+            def get(self, *args, **kwargs):
+                return _Response()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr("requests.Session", _Session)
+        monkeypatch.setattr(
+            DirectURLDownloader,
+            "probe_video_metadata",
+            staticmethod(lambda _path: {"duration": 1}),
+        )
+
+        result = DirectURLDownloader(lock_db_path=str(tmp_path / "db.sqlite")).download(
+            "https://cdn.example.com/video.mp4", tmp_path
+        )
+
+        assert result["video_path"].read_bytes() == b"abc123"
+        assert not (tmp_path / "original.mp4.part").exists()
+
+    def test_download_removes_stale_original_extension(self, tmp_path, monkeypatch):
+        # _find_video_file() checks original.mp4 before original.webm.  A
+        # successful format switch must therefore remove the previous source.
+        stale = tmp_path / "original.mp4"
+        stale.write_bytes(b"old-source")
+
+        class _Response:
+            headers = {"content-type": "video/webm", "content-length": "3"}
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                return [b"new"]
+
+            def close(self):
+                return None
+
+        class _Lock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr("vat.downloaders.direct_url.resource_lock", lambda **kwargs: _Lock())
+
+        class _Session:
+            trust_env = True
+            proxies = {}
+
+            def get(self, *args, **kwargs):
+                return _Response()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr("requests.Session", _Session)
+        monkeypatch.setattr(
+            DirectURLDownloader,
+            "probe_video_metadata",
+            staticmethod(lambda _path: {"duration": 1}),
+        )
+
+        result = DirectURLDownloader(lock_db_path=str(tmp_path / "db.sqlite")).download(
+            "https://cdn.example.com/download", tmp_path
+        )
+
+        assert result["video_path"].name == "original.webm"
+        assert result["video_path"].read_bytes() == b"new"
+        assert not stale.exists()
+
+    def test_download_retries_next_proxy_candidate_on_request_error(self, tmp_path, monkeypatch):
+        class _Response:
+            headers = {"content-type": "video/mp4", "content-length": "6"}
+
+            def __init__(self, failed=False):
+                self.failed = failed
+
+            def raise_for_status(self):
+                if self.failed:
+                    raise requests.ConnectionError("proxy unavailable")
+
+            def iter_content(self, chunk_size):
+                assert chunk_size == 65536
+                return [b"abc", b"123"]
+
+            def close(self):
+                return None
+
+        class _Lock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr("vat.downloaders.direct_url.resource_lock", lambda **kwargs: _Lock())
+        calls = []
+
+        class _Session:
+            def __init__(self):
+                self.trust_env = True
+                self.proxies = {}
+
+            def get(self, *args, **kwargs):
+                calls.append(self.proxies.get("http", ""))
+                return _Response(failed=len(calls) == 1)
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr("requests.Session", _Session)
+        monkeypatch.setattr(
+            DirectURLDownloader,
+            "probe_video_metadata",
+            staticmethod(lambda _path: {"duration": 1}),
+        )
+
+        result = DirectURLDownloader(
+            proxy_candidates=["http://bad:1", "http://good:2"],
+            lock_db_path=str(tmp_path / "db.sqlite"),
+        ).download("https://cdn.example.com/video.mp4", tmp_path)
+
+        assert calls == ["http://bad:1", "http://good:2"]
+        assert result["video_path"].read_bytes() == b"abc123"
+
 
 class TestYoutubeHelperContracts:
     def test_video_info_result_properties(self):
@@ -99,6 +261,22 @@ class TestYoutubeHelperContracts:
         YtDlpLogger().error("ERROR: [youtube] demo123: HTTP Error 429: Too Many Requests")
 
         assert calls == [("error", "ERROR: [youtube] demo123: HTTP Error 429: Too Many Requests")]
+
+    def test_ytdlp_logger_treats_python_deprecation_as_warning(self, monkeypatch):
+        from vat.downloaders import youtube as youtube_module
+
+        calls = []
+        monkeypatch.setattr(youtube_module.logger, "warning", lambda msg: calls.append(("warning", msg)))
+        monkeypatch.setattr(youtube_module.logger, "error", lambda msg: calls.append(("error", msg)))
+
+        logger_adapter = YtDlpLogger()
+        logger_adapter.error("Deprecated Feature: Support for Python version 3.10 has been deprecated")
+
+        assert calls == [(
+            "warning",
+            "Deprecated Feature: Support for Python version 3.10 has been deprecated",
+        )]
+        assert logger_adapter.last_error == ""
 
 
 class TestBaseDownloaderProbeVideoMetadata:

@@ -1,3 +1,4 @@
+import os
 import queue
 from types import SimpleNamespace
 
@@ -144,6 +145,8 @@ def test_asr_chunks_multiprocess_fails_fast_on_worker_model_init_error(monkeypat
     )
 
     monkeypatch.setattr(chunked_asr_module.multiprocessing, "get_context", lambda method: FakeContext())
+    monkeypatch.setattr(chunked_asr_module, "_get_visible_gpu_ids", lambda: [0])
+    monkeypatch.setattr(chunked_asr_module, "_select_worker_gpu_ids", lambda ids, minimum: ids)
 
     with pytest.raises(RuntimeError, match="首次 ASR 需要可用网络下载 Whisper 模型"):
         chunked._asr_chunks_multiprocess(
@@ -276,3 +279,205 @@ def test_has_local_whisper_cache_treats_cached_no_exist_as_missing(monkeypatch):
 
     assert model_source_module.has_local_whisper_cache("large-v3", None) is False
     assert calls == [("Systran/faster-whisper-large-v3", "model.bin")]
+
+
+def test_available_gpu_count_honors_cuda_visible_devices(monkeypatch):
+    from vat.asr import chunked_asr
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    monkeypatch.setattr(
+        "vat.utils.gpu.get_visible_gpu_ids", lambda: [2],
+    )
+    assert chunked_asr._get_available_gpu_count() == 1
+
+
+def test_available_gpu_count_counts_visible_device_list(monkeypatch):
+    from vat.asr import chunked_asr
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setattr("vat.utils.gpu.get_visible_gpu_ids", lambda: [2, 3])
+    assert chunked_asr._get_available_gpu_count() == 2
+
+
+def test_visible_gpu_ids_preserve_physical_scheduler_assignments(monkeypatch):
+    """Worker creation must use the physical IDs resolved from visibility."""
+    from vat.asr import chunked_asr
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setattr("vat.utils.gpu.get_visible_gpu_ids", lambda: [2, 3])
+    assert chunked_asr._get_visible_gpu_ids() == [2, 3]
+
+
+def test_gpu_worker_masks_physical_assignment_by_uuid(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-parent")
+    monkeypatch.setattr("vat.utils.gpu.get_gpu_uuid", lambda gpu_id: f"GPU-physical-{gpu_id}")
+    monkeypatch.setattr('vat.utils.gpu._assert_cuda_driver_uninitialized', lambda: None)
+    masks = []
+
+    def fake_load(gpu_id, kwargs, minimum, logger):
+        masks.append((gpu_id, os.environ["CUDA_VISIBLE_DEVICES"]))
+        return object()
+
+    monkeypatch.setattr(chunked_asr_module, "_load_model_with_memory_check", fake_load)
+    monkeypatch.setattr(chunked_asr_module, "_cleanup_cuda", lambda *args: None)
+    chunks = queue.Queue()
+    chunks.put(None)
+    results = queue.Queue()
+
+    chunked_asr_module._gpu_worker_loop(2, chunks, results, {}, "ja", 8000)
+
+    assert masks == [(2, "GPU-physical-2")]
+    assert results.empty()
+
+
+def test_gpu_worker_reports_unhealthy_assignment_as_fatal(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-parent")
+
+    def fail_uuid(gpu_id):
+        raise RuntimeError("GPU 1 不存在或不可用")
+
+    monkeypatch.setattr("vat.utils.gpu.get_gpu_uuid", fail_uuid)
+    monkeypatch.setattr(chunked_asr_module, "_cleanup_cuda", lambda *args: None)
+    chunks = queue.Queue()
+    results = queue.Queue()
+
+    chunked_asr_module._gpu_worker_loop(1, chunks, results, {}, "ja", 8000)
+
+    result = results.get_nowait()
+    assert result["fatal"] is True
+    assert result["gpu_id"] == 1
+    assert "不可用" in result["error"]
+
+
+def test_gpu_worker_reloads_after_oom_without_rebinding_initialized_cuda(monkeypatch):
+    chunks = queue.Queue()
+    chunks.put((0, "chunk.wav", 0))
+    results = queue.Queue()
+    driver_initialized = False
+    loaded_models = []
+    binding_checks = []
+
+    def assert_driver_uninitialized():
+        binding_checks.append(driver_initialized)
+        if driver_initialized:
+            raise RuntimeError("CUDA 驱动已经初始化，不能修改 CUDA_VISIBLE_DEVICES")
+
+    class FakeModel:
+        def asr_audio(self, path, language):
+            assert path == "chunk.wav"
+            assert language == "ja"
+            if len(loaded_models) == 1:
+                raise RuntimeError("CUDA out of memory")
+            chunks.put(None)
+            return SimpleNamespace(segments=[
+                SimpleNamespace(text="resumed", start_time=0, end_time=1000),
+            ])
+
+    def load_model(gpu_id, kwargs, minimum, logger):
+        nonlocal driver_initialized
+        assert gpu_id == 2
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "GPU-physical-2"
+        driver_initialized = True
+        model = FakeModel()
+        loaded_models.append(model)
+        return model
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-parent")
+    monkeypatch.setattr("vat.utils.gpu.get_gpu_uuid", lambda gpu_id: f"GPU-physical-{gpu_id}")
+    monkeypatch.setattr("vat.utils.gpu._assert_cuda_driver_uninitialized", assert_driver_uninitialized)
+    monkeypatch.setattr(chunked_asr_module, "_load_model_with_memory_check", load_model)
+    monkeypatch.setattr(chunked_asr_module, "_cleanup_cuda", lambda *args: None)
+    monkeypatch.setattr(chunked_asr_module.time, "sleep", lambda _seconds: None)
+
+    chunked_asr_module._gpu_worker_loop(2, chunks, results, {}, "ja", 8000)
+
+    assert binding_checks == [False]
+    assert len(loaded_models) == 2
+    assert results.get_nowait() == {
+        "chunk_idx": 0,
+        "segments": [{"text": "resumed", "start_time": 0, "end_time": 1000}],
+        "error": None,
+    }
+    assert results.empty()
+
+
+def test_whisper_model_load_maps_physical_index_to_cuda_index(monkeypatch):
+    asr = WhisperASR.__new__(WhisperASR)
+    asr.model_name = "test-gpu-map"
+    asr.device = "cuda"
+    asr.compute_type = "float16"
+    asr.download_root = None
+    asr.gpu_id = 2
+    asr.model = None
+    calls = []
+    monkeypatch.setattr(WhisperASR, "_model_cache", {})
+    monkeypatch.setattr(whisper_wrapper_module, "get_cuda_device_index", lambda gpu_id: 1)
+    monkeypatch.setattr(whisper_wrapper_module, "ensure_whisper_model_source_available", lambda *args, **kwargs: None)
+
+    def fake_model(name, **kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(whisper_wrapper_module, "WhisperModel", fake_model)
+
+    asr._load_faster_whisper_model()
+
+    assert calls[0]["device_index"] == 1
+    assert asr.gpu_id == 2
+    assert ("test-gpu-map", "cuda", 1, "float16", None) in WhisperASR._model_cache
+
+
+def test_visible_gpu_ids_support_uuid_masks_before_spawning_workers(monkeypatch):
+    from vat.asr import chunked_asr
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abc,GPU-def")
+    monkeypatch.setattr("vat.utils.gpu.get_visible_gpu_ids", lambda: [2, 3])
+
+    assert chunked_asr._get_visible_gpu_ids() == [2, 3]
+
+
+def test_worker_gpu_selection_skips_occupied_cards(monkeypatch):
+    from vat.asr import chunked_asr
+
+    monkeypatch.setattr(
+        "vat.utils.gpu.check_gpu_free_memory",
+        lambda gpu_id, _minimum: gpu_id != 1,
+    )
+    assert chunked_asr._select_worker_gpu_ids([0, 1, 2], 8000) == [0, 2]
+
+
+def test_worker_gpu_selection_keeps_all_when_probe_is_unavailable(monkeypatch):
+    from vat.asr import chunked_asr
+
+    def fail_probe(*_args, **_kwargs):
+        raise RuntimeError("NVML unavailable")
+
+    monkeypatch.setattr("vat.utils.gpu.check_gpu_free_memory", fail_probe)
+    assert chunked_asr._select_worker_gpu_ids([0, 1], 8000) == [0, 1]
+
+
+def test_whisper_duration_probe_fails_fast_on_ffprobe_error(monkeypatch, tmp_path):
+    from vat.asr.whisper_wrapper import WhisperASR
+
+    asr = WhisperASR.__new__(WhisperASR)
+    monkeypatch.setattr(
+        "vat.asr.whisper_wrapper.subprocess.run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError("ffprobe missing")),
+    )
+
+    with pytest.raises(RuntimeError, match="无法读取音频时长"):
+        asr._get_audio_duration(tmp_path / "audio.wav")
+
+
+def test_explicit_cpu_asr_does_not_require_gpu_detection(monkeypatch, tmp_path):
+    from vat.asr.whisper_wrapper import WhisperASR
+
+    asr = WhisperASR.__new__(WhisperASR)
+    asr.device = 'cpu'
+    asr.enable_chunked = False
+    monkeypatch.setattr(asr, '_get_audio_duration', lambda _path: 2)
+    monkeypatch.setattr('vat.asr.chunked_asr._get_available_gpu_count',
+                        lambda: pytest.fail('explicit CPU must not query GPU'))
+    expected = object()
+    monkeypatch.setattr(asr, 'asr_audio', lambda *_args: expected)
+    assert asr._asr_with_chunking(tmp_path / 'audio.wav') is expected

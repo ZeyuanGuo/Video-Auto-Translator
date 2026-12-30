@@ -191,8 +191,13 @@ async def add_playlist(
     from vat.downloaders import YouTubeDownloader
 
     config = get_web_config()
-    downloader = YouTubeDownloader(
+    downloader_kwargs = dict(
         proxy=config.get_stage_proxy("downloader"),
+        proxy_candidates=(
+            config.get_stage_proxy_candidates("downloader")
+            if hasattr(config, "get_stage_proxy_candidates")
+            else ([config.get_stage_proxy("downloader")] if config.get_stage_proxy("downloader") else [])
+        ),
         video_format=config.downloader.youtube.format,
         cookies_file=config.downloader.youtube.cookies_file,
         remote_components=config.downloader.youtube.remote_components,
@@ -200,6 +205,9 @@ async def add_playlist(
         download_cooldown=config.downloader.youtube.download_delay,
         max_concurrent_downloads=getattr(config.concurrency, "max_concurrent_downloads", 1),
     )
+    if hasattr(config, "get_stage_proxy_for_client"):
+        downloader_kwargs["trust_env"] = config.get_stage_proxy_for_client("downloader") != "__VAT_DIRECT__"
+    downloader = YouTubeDownloader(**downloader_kwargs)
 
     try:
         if not request.url:

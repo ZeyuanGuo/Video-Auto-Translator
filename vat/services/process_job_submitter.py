@@ -10,6 +10,25 @@ from typing import Callable, List, Optional
 from vat.config import Config
 
 
+def _build_job_manager(db_path: str, config_path: Optional[str] = None):
+    from vat.web.jobs import JobManager
+
+    return JobManager(
+        db_path,
+        str(Path(db_path).parent / "job_logs"),
+        config_path=config_path,
+    )
+
+
+def build_process_job_reconciler(db_path: str) -> Callable[[], None]:
+    """Build the JobManager-owned status refresh used before Watch retries.
+
+    Refreshing before submission fixes the previous job's terminal result
+    before a retry can replace the latest task records, without a Web request.
+    """
+    return _build_job_manager(db_path).cleanup_all_orphaned_running_tasks
+
+
 def build_process_job_submitter(
     config: Config,
     config_path: Optional[str] = None,
@@ -19,14 +38,7 @@ def build_process_job_submitter(
 
     返回的 callable 只暴露业务层需要的参数。
     """
-    from vat.web.jobs import JobManager
-
-    log_dir = Path(config.storage.database_path).parent / "job_logs"
-    job_manager = JobManager(
-        str(config.storage.database_path),
-        str(log_dir),
-        config_path=config_path,
-    )
+    job_manager = _build_job_manager(str(config.storage.database_path), config_path)
 
     def submitter(
         *,

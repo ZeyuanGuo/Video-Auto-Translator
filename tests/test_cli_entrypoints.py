@@ -96,6 +96,47 @@ def test_init_command_returns_nonzero_on_write_failure(monkeypatch):
     assert "创建配置文件失败: boom" in result.output
 
 
+def test_vocal_separator_model_download_uses_local_opener_without_installing_global(monkeypatch, tmp_path):
+    from vat.asr.vocal_separation.separator import VocalSeparator
+
+    observed = {}
+
+    class Response:
+        headers = {"Content-Length": "3"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _size):
+            if observed.get("read"):
+                return b""
+            observed["read"] = True
+            return b"abc"
+
+    class Opener:
+        def open(self, request, timeout):
+            observed["url"] = request.full_url
+            observed["timeout"] = timeout
+            return Response()
+
+    def build_opener(handler):
+        observed["handler"] = handler
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    monkeypatch.setattr("urllib.request.install_opener", lambda _opener: (_ for _ in ()).throw(AssertionError("must not install global opener")))
+
+    separator = VocalSeparator(models_dir=tmp_path, device="cpu", proxy="http://proxy:8080")
+    assert separator._download_model() is True
+    assert (tmp_path / "vocal_separator" / "model.tmp").exists() is False
+    assert (tmp_path / "vocal_separator" / "model.ckpt").read_bytes() == b"abc"
+    assert observed["url"].startswith("https://huggingface.co/")
+    assert observed["timeout"] == 300
+
+
 def test_web_command_delegates_to_run_server_with_group_config(monkeypatch):
     observed = {}
 

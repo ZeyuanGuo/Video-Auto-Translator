@@ -13,6 +13,13 @@ import pytest
 from vat.embedder.ffmpeg_wrapper import FFmpegWrapper
 
 
+@pytest.fixture(autouse=True)
+def mock_cuda_device_queries(monkeypatch):
+    """Runtime unit tests exercise planning, not the host's GPU inventory."""
+    monkeypatch.setattr('vat.utils.gpu.get_cuda_device_index', lambda gpu_id: gpu_id)
+    monkeypatch.setattr('vat.utils.gpu.get_visible_gpu_ids', lambda: list(range(8)))
+
+
 class TestFFmpegWrapperInit:
     def test_init_raises_when_ffmpeg_missing(self, monkeypatch):
         monkeypatch.setattr("shutil.which", lambda name: None)
@@ -2659,6 +2666,7 @@ class TestFFmpegWrapperHardEmbedPlanning:
 
     def test_build_hard_embed_ffmpeg_command_uses_hevc_nvenc_and_vbr_bitrate(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
+        monkeypatch.setattr("vat.utils.gpu.get_cuda_device_index", lambda gpu_id: gpu_id)
         wrapper = FFmpegWrapper()
         video = tmp_path / "video.mp4"
         out = tmp_path / "out.mp4"
@@ -2700,6 +2708,7 @@ class TestFFmpegWrapperHardEmbedPlanning:
     def test_build_hard_embed_ffmpeg_command_maps_cuda_visible_devices_single_gpu(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+        monkeypatch.setattr("vat.utils.gpu.get_cuda_device_index", lambda gpu_id: 0)
         wrapper = FFmpegWrapper()
         video = tmp_path / "video.mp4"
         out = tmp_path / "out.mp4"
@@ -2722,6 +2731,7 @@ class TestFFmpegWrapperHardEmbedPlanning:
     def test_build_hard_embed_ffmpeg_command_maps_cuda_visible_devices_multi_gpu(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,2,3")
+        monkeypatch.setattr("vat.utils.gpu.get_cuda_device_index", lambda gpu_id: 1)
         wrapper = FFmpegWrapper()
         video = tmp_path / "video.mp4"
         out = tmp_path / "out.mp4"
@@ -3714,7 +3724,7 @@ class TestFFmpegWrapperMaskViolationPlanning:
             ("acquire", {"gpu_id": 3, "timeout": 300}),
         ]
 
-    def test_plan_mask_violation_execution_falls_back_to_gpu_zero_and_constqp_when_bitrate_missing(self, monkeypatch, tmp_path):
+    def test_plan_mask_violation_execution_uses_constqp_when_bitrate_missing(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
         wrapper = FFmpegWrapper()
         video = tmp_path / "video.mp4"
@@ -3738,7 +3748,7 @@ class TestFFmpegWrapperMaskViolationPlanning:
             vf="vf=planned",
             af="af=planned",
             video_info={"bit_rate": 0},
-            gpu_device="cuda:not-a-number",
+            gpu_device="cuda:0",
         )
 
         assert gpu_id == 0

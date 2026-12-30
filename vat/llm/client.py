@@ -42,6 +42,7 @@ _vertex_token_lock = threading.Lock()
 _VERTEX_TOKEN_REFRESH_SKEW_SEC = 120
 _VERTEX_TOKEN_REFRESH_RETRY_DELAYS_SEC = [1, 2]
 _VERTEX_TOKEN_HTTP_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
+_DIRECT_PROXY_SENTINEL = "__VAT_DIRECT__"
 
 logger = setup_logger("llm_client")
 
@@ -83,7 +84,7 @@ def _resolve_provider(base_url: str = "") -> str:
     return _get_env_provider()
 
 
-def prewarm_vertex_access_token(base_url: str = "", proxy: str = "") -> None:
+def prewarm_vertex_access_token(base_url: str = "", proxy: Optional[str] = "") -> None:
     """Best-effort prewarm for Vertex ADC access tokens.
 
     No-op unless current provider resolves to vertex_native and auth_mode=adc.
@@ -92,6 +93,10 @@ def prewarm_vertex_access_token(base_url: str = "", proxy: str = "") -> None:
         return
     if _get_env_vertex_auth_mode() != "adc":
         return
+    # ``None`` is the explicit direct/no-environment-proxy route.  Passing the
+    # internal sentinel through would make the token client treat it as a URL.
+    if proxy == _DIRECT_PROXY_SENTINEL:
+        proxy = None
     _get_vertex_access_token(proxy=proxy)
 
 
@@ -101,7 +106,55 @@ def _extract_message_text(content: Any) -> str:
     raise ValueError(f"当前仅支持字符串消息内容，实际类型: {type(content).__name__}")
 
 
-def _build_vertex_request(messages: List[dict], temperature: float, **kwargs: Any) -> Dict[str, Any]:
+def _model_supports_reasoning_effort(model: str) -> bool:
+    """Whether the model family has a commonly supported reasoning control."""
+    name = (model or "").strip().lower()
+    return name.startswith(("gpt-", "o", "claude", "gemini-"))
+
+
+def _is_reasoning_parameter_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+    if status_code not in (400, 422):
+        return False
+    body = getattr(exc, "body", None)
+    text = f"{exc} {body!r}".lower()
+    return any(marker in text for marker in (
+        "reasoning_effort",
+        "reasoning effort",
+        "thinkingconfig",
+        "thinking_level",
+        "thinking level",
+        "unsupported parameter",
+        "unknown parameter",
+    ))
+
+
+def _llm_error_status_code(exc: Exception) -> Optional[int]:
+    """Return the HTTP status carried by an SDK error, when available.
+
+    OpenAI-compatible gateways expose a 524 as ``InternalServerError``. The
+    exception class alone is therefore not enough to distinguish a gateway
+    timeout from a generic upstream 5xx in diagnostics or local fallbacks.
+    """
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None) if response is not None else None
+    try:
+        return int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_vertex_request(
+    messages: List[dict],
+    temperature: float,
+    model: str = "",
+    **kwargs: Any,
+) -> Dict[str, Any]:
     system_parts: List[Dict[str, str]] = []
     contents: List[Dict[str, Any]] = []
 
@@ -126,6 +179,14 @@ def _build_vertex_request(messages: List[dict], temperature: float, **kwargs: An
     max_tokens = kwargs.get("max_tokens")
     if max_tokens is not None:
         request_body["generationConfig"]["maxOutputTokens"] = max_tokens
+
+    # Gemini 3's native API names the high reasoning setting ``thinkingLevel``.
+    # Keep this outside user config; older Gemini/API versions can reject it and
+    # _call_vertex_native will retry once without the optional field.
+    if model.lower().startswith("gemini-3"):
+        request_body["generationConfig"]["thinkingConfig"] = {
+            "thinkingLevel": "HIGH",
+        }
 
     return request_body
 
@@ -273,7 +334,7 @@ def _request_service_account_token_httpx(
     return token, expiry_ts
 
 
-def _get_vertex_access_token(credentials_path: str = "", proxy: str = "") -> str:
+def _get_vertex_access_token(credentials_path: str = "", proxy: Optional[str] = "") -> str:
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
     resolved_path = _resolve_vertex_credentials_path(credentials_path)
     cache_key = _get_vertex_token_cache_key(resolved_path)
@@ -322,7 +383,9 @@ def _get_vertex_access_token(credentials_path: str = "", proxy: str = "") -> str
             return credentials
 
         last_exc: Optional[Exception] = None
-        refresh_proxies: List[Optional[str]] = [proxy] if proxy else [""]
+        # Empty string inherits the process environment; None explicitly
+        # disables it for a direct route.
+        refresh_proxies: List[Optional[str]] = [proxy] if proxy != "" else [""]
         if proxy:
             refresh_proxies.append(None)
 
@@ -375,12 +438,14 @@ def _call_vertex_native(
     proxy: str = "",
     **kwargs: Any,
 ) -> Any:
+    direct = proxy == _DIRECT_PROXY_SENTINEL
+    effective_proxy = "" if direct else proxy
     effective_key = api_key or os.getenv("OPENAI_API_KEY", "").strip()
     location = _get_env_vertex_location()
     auth_mode = _get_env_vertex_auth_mode()
     project_id = _get_env_vertex_project_id()
 
-    request_body = _build_vertex_request(messages, temperature, **kwargs)
+    request_body = _build_vertex_request(messages, temperature, model=model, **kwargs)
     headers = {"Content-Type": "application/json"}
 
     if auth_mode == "adc":
@@ -388,7 +453,7 @@ def _call_vertex_native(
             raise ValueError("Vertex LLM 配置不完整: project_id=缺失")
         if not location:
             raise ValueError("Vertex LLM 配置不完整: location=缺失")
-        headers["Authorization"] = f"Bearer {_get_vertex_access_token(proxy=proxy)}"
+        headers["Authorization"] = f"Bearer {_get_vertex_access_token(proxy=None if direct else effective_proxy)}"
         endpoint = (
             "https://aiplatform.googleapis.com/v1/projects/"
             f"{project_id}/locations/{location}/publishers/google/models/{model}:generateContent"
@@ -401,17 +466,46 @@ def _call_vertex_native(
             f"{model}:generateContent?key={effective_key}"
         )
 
-    try:
-        response = httpx.post(
-            endpoint,
-            json=request_body,
-            headers=headers,
-            timeout=openai.DEFAULT_TIMEOUT,
-            proxy=proxy or None,
-        )
+    def _post(body: Dict[str, Any]):
+        if direct:
+            with httpx.Client(
+                trust_env=False,
+                timeout=openai.DEFAULT_TIMEOUT,
+            ) as client:
+                response = client.post(endpoint, json=body, headers=headers)
+        else:
+            response = httpx.post(
+                endpoint,
+                json=body,
+                headers=headers,
+                timeout=openai.DEFAULT_TIMEOUT,
+                proxy=effective_proxy or None,
+            )
         response.raise_for_status()
+        return response
+
+    try:
+        response = _post(request_body)
     except httpx.HTTPStatusError as exc:
-        _raise_vertex_http_error(exc)
+        # Thinking controls are optional across Gemini generations and gateways.
+        # A rejected optional field must not make an otherwise usable endpoint fail.
+        if (
+            exc.response.status_code in (400, 422)
+            and request_body.get("generationConfig", {}).get("thinkingConfig")
+        ):
+            logger.warning("Vertex Gemini 不支持 thinkingLevel=HIGH，移除可选思考参数后重试")
+            request_body = dict(request_body)
+            generation_config = dict(request_body.get("generationConfig", {}))
+            generation_config.pop("thinkingConfig", None)
+            request_body["generationConfig"] = generation_config
+            try:
+                response = _post(request_body)
+            except httpx.HTTPStatusError as retry_exc:
+                _raise_vertex_http_error(retry_exc)
+            except httpx.HTTPError as retry_exc:
+                raise RuntimeError(f"Vertex API 网络请求失败: {retry_exc}") from retry_exc
+        else:
+            _raise_vertex_http_error(exc)
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Vertex API 网络请求失败: {exc}") from exc
 
@@ -486,7 +580,9 @@ def get_llm_client() -> Any:
                 base_url = os.getenv("OPENAI_BASE_URL", "").strip()
                 base_url = normalize_base_url(base_url)
                 api_key = os.getenv("OPENAI_API_KEY", "").strip()
-                logger.debug(f"OPENAI_BASE_URL: {base_url}, OPENAI_API_KEY: {api_key}")
+                logger.debug(
+                    f"OPENAI_BASE_URL: {base_url}, OPENAI_API_KEY: {'set' if api_key else 'missing'}"
+                )
 
                 if not base_url or not api_key:
                     raise ValueError(
@@ -531,23 +627,31 @@ def get_or_create_client(api_key: str = "", base_url: str = "", proxy: str = "")
             f"base_url={'设置' if effective_url else '缺失'}"
         )
     
-    # proxy 为空时不纳入 registry_key（使用环境变量，与无 proxy 等效）
-    registry_key = (effective_url, effective_key, proxy)
+    direct = proxy == _DIRECT_PROXY_SENTINEL
+    effective_proxy = "" if direct else proxy
+    registry_key = (effective_url, effective_key, _DIRECT_PROXY_SENTINEL if direct else effective_proxy)
     
     if registry_key not in _client_registry:
         with _registry_lock:
             if registry_key not in _client_registry:
                 client_kwargs = dict(base_url=effective_url, api_key=effective_key)
-                if proxy:
+                if direct:
+                    client_kwargs["http_client"] = httpx.Client(
+                        trust_env=False,
+                        timeout=openai.DEFAULT_TIMEOUT,
+                        limits=openai.DEFAULT_CONNECTION_LIMITS,
+                    )
+                    logger.debug(f"Created direct LLM client for: {effective_url}")
+                elif effective_proxy:
                     # 显式指定代理，覆盖环境变量
                     # 必须传入与 OpenAI SDK 一致的 timeout 和 limits，
                     # 否则 httpx 裸默认值（pool_timeout=5s）会导致高并发下 PoolTimeout
                     client_kwargs["http_client"] = httpx.Client(
-                        proxy=proxy,
+                        proxy=effective_proxy,
                         timeout=openai.DEFAULT_TIMEOUT,
                         limits=openai.DEFAULT_CONNECTION_LIMITS,
                     )
-                    logger.debug(f"Created LLM client for: {effective_url} (proxy: {proxy})")
+                    logger.debug(f"Created LLM client for: {effective_url} (proxy: {effective_proxy})")
                 else:
                     logger.debug(f"Created LLM client for: {effective_url}")
                 _client_registry[registry_key] = OpenAI(**client_kwargs)
@@ -556,8 +660,13 @@ def get_or_create_client(api_key: str = "", base_url: str = "", proxy: str = "")
 
 
 def before_sleep_log(retry_state: RetryCallState) -> None:
+    exc = retry_state.outcome.exception()
+    status_code = _llm_error_status_code(exc) if exc else None
+    status_text = f" HTTP {status_code}" if status_code is not None else ""
     logger.warning(
-        "Rate Limit Error, sleeping and retrying... Please lower your thread concurrency or use better OpenAI API."
+        "LLM 瞬态错误%s (%s)，第 %d 次请求失败，%.1fs 后重试",
+        status_text,
+        type(exc).__name__, retry_state.attempt_number, retry_state.next_action.sleep,
     )
 
 
@@ -565,7 +674,10 @@ def before_sleep_log(retry_state: RetryCallState) -> None:
 @retry(
     stop=stop_after_attempt(10),
     wait=wait_random_exponential(multiplier=1, min=5, max=60),
-    retry=retry_if_exception_type(openai.RateLimitError),
+    retry=retry_if_exception_type(
+        (openai.RateLimitError, openai.APIConnectionError,
+         openai.APITimeoutError, openai.InternalServerError)
+    ),
     before_sleep=before_sleep_log,
 )
 def call_llm(
@@ -616,12 +728,54 @@ def call_llm(
             kwargs.setdefault("extra_body", {})
             kwargs["extra_body"].setdefault("thinking", {"type": "disabled"})
 
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,  # pyright: ignore[reportArgumentType]
-            temperature=temperature,
-            **kwargs,
-        )
+        request_kwargs = dict(kwargs)
+        if _model_supports_reasoning_effort(model):
+            request_kwargs.setdefault("reasoning_effort", "xhigh")
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,  # pyright: ignore[reportArgumentType]
+                temperature=temperature,
+                **request_kwargs,
+            )
+        except openai.APIStatusError as exc:
+            # xhigh is deliberately attempted first for reasoning-capable
+            # models. Some gateways enforce a shorter request deadline while
+            # extended reasoning is enabled and report that as HTTP 524 rather
+            # than rejecting the optional parameter. Retry this same call once
+            # without the optional control before the outer transient policy
+            # repeats the request. The fallback is explicit in logs and never
+            # turns a failed request into a successful no-op.
+            if (
+                _llm_error_status_code(exc) == 524
+                and "reasoning_effort" in request_kwargs
+            ):
+                logger.warning(
+                    "LLM 网关返回 HTTP 524，移除可选 reasoning_effort=xhigh 后重试 "
+                    "（model=%s；仅本次请求回退）",
+                    model,
+                )
+                request_kwargs.pop("reasoning_effort", None)
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # pyright: ignore[reportArgumentType]
+                    temperature=temperature,
+                    **request_kwargs,
+                )
+            elif "reasoning_effort" not in request_kwargs or not _is_reasoning_parameter_error(exc):
+                raise
+            else:
+                logger.warning(
+                    "LLM 服务端不支持 reasoning_effort=xhigh，移除可选参数后重试（model=%s）",
+                    model,
+                )
+                request_kwargs.pop("reasoning_effort", None)
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # pyright: ignore[reportArgumentType]
+                    temperature=temperature,
+                    **request_kwargs,
+                )
 
     # Validate response (exceptions are not cached by diskcache)
     if not (

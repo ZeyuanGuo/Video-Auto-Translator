@@ -260,6 +260,102 @@ class TestJobSupportContracts:
         assert job_manager.submit_tools_calls[0]["task_params"] == {"kind": "llm-all"}
 
     @pytest.mark.anyio
+    async def test_run_all_network_targets_submits_background_job(self, app, client, monkeypatch):
+        from vat.web.routes.test_center import router
+
+        job_manager = _FakeJobManager()
+        app.include_router(router)
+        monkeypatch.setattr("vat.web.routes.test_center.get_job_manager", lambda: job_manager, raising=False)
+
+        async with client as ac:
+            response = await ac.post("/api/test-center/network/run-all")
+
+        assert response.status_code == 200
+        assert response.json()["job_id"] == "job-1"
+        assert job_manager.submit_tools_calls[0]["task_params"] == {"kind": "network-all"}
+
+    @pytest.mark.anyio
+    async def test_network_target_requires_target_or_url(self, app, client):
+        from vat.web.routes.test_center import router
+
+        app.include_router(router)
+        async with client as ac:
+            response = await ac.post("/api/test-center/network/run", json={})
+
+        assert response.status_code == 400
+
+    @pytest.mark.anyio
+    async def test_network_routes_returns_selectable_server_side_choices(self, app, client, monkeypatch):
+        from vat.web.routes.test_center import router
+
+        app.include_router(router)
+        expected = {"options": [{"id": "direct", "label": "直连"}], "stages": []}
+        monkeypatch.setattr("vat.web.routes.test_center.test_center_service.list_network_routes", lambda: expected)
+        async with client as ac:
+            response = await ac.get("/api/test-center/network/routes")
+        assert response.status_code == 200
+        assert response.json() == expected
+
+    @pytest.mark.anyio
+    async def test_network_route_save_passes_choice_without_proxy_url(self, app, client, monkeypatch):
+        from vat.web.routes.test_center import router
+
+        app.include_router(router)
+        captured = {}
+
+        def save(stage, route_id):
+            captured.update(stage=stage, route_id=route_id)
+            return {"reloaded": True, "routes": {"stages": [], "options": []}}
+
+        monkeypatch.setattr("vat.web.routes.test_center.test_center_service.save_network_route", save)
+        async with client as ac:
+            response = await ac.post("/api/test-center/network/routes", json={"stage": "downloader", "route_id": "direct"})
+        assert response.status_code == 200
+        assert captured == {"stage": "downloader", "route_id": "direct"}
+        assert response.json()["reloaded"] is True
+
+    @pytest.mark.anyio
+    async def test_network_route_save_invalid_choice_returns_400(self, app, client, monkeypatch):
+        from vat.web.routes.test_center import router
+
+        app.include_router(router)
+
+        def save(stage, route_id):
+            raise ValueError("出口已不可用")
+
+        monkeypatch.setattr("vat.web.routes.test_center.test_center_service.save_network_route", save)
+        async with client as ac:
+            response = await ac.post("/api/test-center/network/routes", json={"stage": "downloader", "route_id": "missing"})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "出口已不可用"
+
+    @pytest.mark.anyio
+    async def test_custom_network_target_persists_url_and_stage(self, app, client, monkeypatch):
+        from vat.web.routes.test_center import router
+
+        job_manager = _FakeJobManager()
+        app.include_router(router)
+        monkeypatch.setattr("vat.web.routes.test_center.get_job_manager", lambda: job_manager, raising=False)
+
+        async with client as ac:
+            response = await ac.post(
+                "/api/test-center/network/run",
+                json={
+                    "target_id": "custom",
+                    "url": "https://example.com/health",
+                    "stage": "downloader",
+                },
+            )
+
+        assert response.status_code == 200
+        assert job_manager.submit_tools_calls[0]["task_params"] == {
+            "kind": "network",
+            "target_id": "custom",
+            "url": "https://example.com/health",
+            "stage": "downloader",
+        }
+
+    @pytest.mark.anyio
     async def test_prompt_preview_returns_service_result(self, app, client, monkeypatch):
         from vat.web.routes.test_center import router
 

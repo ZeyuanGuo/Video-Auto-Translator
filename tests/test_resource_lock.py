@@ -153,6 +153,21 @@ class TestResourceLockBasic:
         lock1.release()
         lock2.release()
 
+    def test_database_schema_error_fails_fast(self, db_path, monkeypatch):
+        lock = ResourceLock(db_path, 'broken', timeout_seconds=1)
+
+        class BrokenConnection:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("no such table: resource_cooldowns")
+            def rollback(self):
+                pass
+            def close(self):
+                pass
+
+        monkeypatch.setattr(lock, "_get_connection", lambda: BrokenConnection())
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            lock._try_acquire()
+
 
 class TestCooldown:
     """冷却时间测试"""

@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List, Callable, Union
 
 from vat.media import extract_audio_ffmpeg, probe_media_info
-from vat.utils.gpu import resolve_gpu_device, get_available_gpus, is_cuda_available
 from vat.utils.logger import setup_logger
 
 logger = setup_logger("ffmpeg_wrapper")
@@ -46,17 +45,17 @@ class _NvencSessionManager:
             if self._initialized:
                 return
             self._max_per_gpu = max_per_gpu
-            try:
-                gpus = get_available_gpus()
-                for gpu in gpus:
-                    self._semaphores[gpu.index] = threading.Semaphore(max_per_gpu)
-                    self._active_sessions[gpu.index] = 0
-                logger.info(
-                    f"NVENC 会话管理器已初始化: {len(gpus)} 张 GPU, "
-                    f"每卡最大 {max_per_gpu} 会话"
-                )
-            except Exception as e:
-                logger.warning(f"无法探测 GPU 列表，NVENC 会话管理器降级: {e}")
+            from vat.utils.gpu import get_visible_gpu_ids
+            gpu_ids = get_visible_gpu_ids()
+            if not gpu_ids:
+                raise RuntimeError("没有健康且 CUDA 可见的 GPU，无法初始化 NVENC 会话")
+            for gpu_id in gpu_ids:
+                self._semaphores[gpu_id] = threading.Semaphore(max_per_gpu)
+                self._active_sessions[gpu_id] = 0
+            logger.info(
+                f"NVENC 会话管理器已初始化: {len(gpu_ids)} 张 GPU, "
+                f"每卡最大 {max_per_gpu} 会话"
+            )
             self._initialized = True
     
     def _ensure_gpu(self, gpu_id: int) -> None:
@@ -76,18 +75,16 @@ class _NvencSessionManager:
         Raises:
             RuntimeError: 没有可用 GPU
         """
-        if not self._semaphores:
-            # 尚未初始化或无 GPU，fallback 到 resolve_gpu_device
-            from vat.utils.gpu import select_best_gpu
-            gpu_id = select_best_gpu(min_free_memory_mb=1000)
-            if gpu_id is None:
-                raise RuntimeError("没有可用 GPU")
+        from vat.utils.gpu import get_visible_gpu_ids
+        gpu_ids = get_visible_gpu_ids()
+        if not gpu_ids:
+            raise RuntimeError("没有健康且 CUDA 可见的 GPU，无法分配 NVENC 会话")
+        for gpu_id in gpu_ids:
             self._ensure_gpu(gpu_id)
-            return gpu_id
         
         with self._lock:
-            # 选择活跃会话最少的 GPU
-            best_gpu = min(self._active_sessions, key=self._active_sessions.get)
+            # Cached sessions on other devices do not widen current visibility.
+            best_gpu = min(gpu_ids, key=self._active_sessions.get)
             return best_gpu
     
     def acquire(self, gpu_id: int, timeout: float = 600) -> bool:
@@ -469,6 +466,44 @@ class FFmpegWrapper:
             temp_files_to_cleanup=temp_files_to_cleanup,
         )
 
+    def embed_subtitle_hard_chunked(
+        self,
+        video_path: Path,
+        subtitle_path: Path,
+        output_path: Path,
+        video_codec: str = 'hevc',
+        audio_codec: str = 'copy',
+        crf: int = 28,
+        preset: str = 'p4',
+        gpu_devices: Optional[List[int]] = None,
+        fonts_dir: Optional[str] = None,
+        subtitle_style: Optional[str] = None,
+        style_dir: Optional[str] = None,
+        reference_height: int = 720,
+        max_nvenc_sessions: int = 1,
+        progress_callback: Optional[Callable[[str, str], None]] = None,
+    ) -> bool:
+        """在多张明确空闲 GPU 上并行嵌入单个视频的硬字幕。"""
+        from .chunked import embed_subtitle_hard_chunked
+
+        return embed_subtitle_hard_chunked(
+            self,
+            video_path=video_path,
+            subtitle_path=subtitle_path,
+            output_path=output_path,
+            video_codec=video_codec,
+            audio_codec=audio_codec,
+            crf=crf,
+            preset=preset,
+            gpu_devices=gpu_devices or [],
+            fonts_dir=fonts_dir,
+            subtitle_style=subtitle_style,
+            style_dir=style_dir,
+            reference_height=reference_height,
+            max_nvenc_sessions=max_nvenc_sessions,
+            progress_callback=progress_callback,
+        )
+
     def _prepare_hard_embed_preflight(
         self,
         *,
@@ -750,22 +785,10 @@ class FFmpegWrapper:
 
     def _resolve_ffmpeg_gpu_id(self, gpu_id: int) -> int:
         """将物理 GPU 编号映射为 FFmpeg 进程可见的 CUDA 设备编号。"""
-        visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        if not visible_devices:
-            return gpu_id
-
-        visible_gpu_ids = [part.strip() for part in visible_devices.split(",") if part.strip()]
-        if not visible_gpu_ids or not all(part.isdigit() for part in visible_gpu_ids):
-            return gpu_id
-
-        gpu_id_text = str(gpu_id)
-        if gpu_id_text not in visible_gpu_ids:
-            return gpu_id
-
-        mapped_gpu_id = visible_gpu_ids.index(gpu_id_text)
+        from vat.utils.gpu import get_cuda_device_index
+        mapped_gpu_id = get_cuda_device_index(gpu_id)
         if mapped_gpu_id != gpu_id:
             logger.info(
-                f"CUDA_VISIBLE_DEVICES={visible_devices}; "
                 f"FFmpeg GPU {gpu_id} 映射为可见索引 {mapped_gpu_id}"
             )
         return mapped_gpu_id
@@ -1236,13 +1259,8 @@ class FFmpegWrapper:
         """规划违规遮罩执行阶段所需 GPU 与 ffmpeg 命令。"""
         _nvenc_manager.init()
 
-        if gpu_device == "auto":
-            gpu_id = _nvenc_manager.select_gpu()
-        else:
-            try:
-                gpu_id = int(gpu_device.split(":")[1])
-            except (IndexError, ValueError):
-                gpu_id = 0
+        gpu_id = self._resolve_hard_embed_gpu_device(gpu_device)
+        ffmpeg_gpu_id = self._resolve_ffmpeg_gpu_id(gpu_id)
 
         if not _nvenc_manager.acquire(gpu_id, timeout=300):
             logger.error(f"NVENC 会话获取超时: GPU {gpu_id}")
@@ -1262,12 +1280,12 @@ class FFmpegWrapper:
         cmd = [
             'ffmpeg',
             '-hwaccel', 'cuda',
-            '-hwaccel_device', str(gpu_id),
+            '-hwaccel_device', str(ffmpeg_gpu_id),
             '-i', str(video_path),
             '-vf', vf,
             '-af', af,
             '-c:v', 'hevc_nvenc',
-            '-gpu', str(gpu_id),
+            '-gpu', str(ffmpeg_gpu_id),
             *codec_params,
             '-preset', 'p4',
             '-c:a', 'aac',
