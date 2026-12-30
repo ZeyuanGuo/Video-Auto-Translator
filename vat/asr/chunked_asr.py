@@ -246,6 +246,18 @@ def _gpu_worker_loop(
     worker_logger.info(f"Worker GPU {gpu_id} 已退出")
 
 
+def _close_worker(worker: multiprocessing.Process) -> None:
+    """等 worker 退出并释放它占用的系统资源；CUDA 进程可能不响应 SIGTERM，最后用 SIGKILL。"""
+    worker.join(timeout=30)
+    for stop in (worker.terminate, worker.kill):
+        if not worker.is_alive():
+            break
+        logger.warning(f"{worker.name} 没有按时退出，强制结束")
+        stop()
+        worker.join(timeout=10)
+    worker.close()
+
+
 def _load_model_with_memory_check(
     gpu_id: int,
     whisper_kwargs: Dict[str, Any],
@@ -528,7 +540,7 @@ class ChunkedASR:
         total_chunks = len(chunks)
         results: List[Optional[ASRData]] = [None] * total_chunks
         temp_files = []
-        workers: List[multiprocessing.Process] = []
+        workers: Dict[int, multiprocessing.Process] = {}  # 显卡编号 -> 正在使用它的 worker
         
         try:
             # 1. 将 chunk 写入临时文件（进程间通过文件传递）
@@ -591,8 +603,6 @@ class ChunkedASR:
                 f"min_free_memory_mb={min_free_memory_mb}"
             )
             
-            active_gpu_ids = set()
-
             def start_worker(gpu_id: int):
                 p = ctx.Process(
                     target=_gpu_worker_loop,
@@ -607,8 +617,7 @@ class ChunkedASR:
                     name=f"asr-worker-gpu{gpu_id}",
                 )
                 p.start()
-                workers.append(p)
-                active_gpu_ids.add(gpu_id)
+                workers[gpu_id] = p
 
             for gpu_id in worker_gpu_ids[:active_gpu_count]:
                 start_worker(gpu_id)
@@ -626,7 +635,7 @@ class ChunkedASR:
                     result = result_queue.get(timeout=600)  # 10分钟超时（单个 chunk 最长处理时间）
                 except queue.Empty:
                     # 检查是否所有 worker 都已退出
-                    alive_workers = [w for w in workers if w.is_alive()]
+                    alive_workers = [w for w in workers.values() if w.is_alive()]
                     if not alive_workers:
                         logger.error(
                             f"所有 worker 已退出，但只收到 {received_results}/{expected_results} 个结果"
@@ -645,8 +654,8 @@ class ChunkedASR:
                     raise RuntimeError(error)
 
                 if result.get('released'):
-                    active_gpu_ids.discard(result['gpu_id'])
-                    idle_gpu_ids = [g for g in visible_gpu_ids if g not in active_gpu_ids]
+                    _close_worker(workers.pop(result['gpu_id']))
+                    idle_gpu_ids = [g for g in visible_gpu_ids if g not in workers]
                     next_gpu_id = _select_worker_gpu_ids(idle_gpu_ids, min_free_memory_mb)[0]
                     logger.info(
                         f"GPU {result['gpu_id']} 显存不足，"
@@ -697,18 +706,8 @@ class ChunkedASR:
             for _ in workers:
                 chunk_queue.put(None)
             
-            # 等待 worker 进程结束
-            for w in workers:
-                w.join(timeout=30)
-                if w.is_alive():
-                    logger.warning(f"Worker {w.name} 未在30s内退出，发送 SIGTERM")
-                    w.terminate()
-                    w.join(timeout=10)
-                    if w.is_alive():
-                        # CUDA 进程可能不响应 SIGTERM，使用 SIGKILL
-                        logger.warning(f"Worker {w.name} SIGTERM 无效，发送 SIGKILL")
-                        w.kill()
-                        w.join(timeout=5)
+            while workers:
+                _close_worker(workers.popitem()[1])
             
             # 7. 检查完整性：是否有 chunk 失败或丢失
             missing_chunks = [i for i, r in enumerate(results) if r is None]
@@ -741,17 +740,9 @@ class ChunkedASR:
             return [r for r in results if r is not None]
             
         finally:
-            # 确保所有 worker 进程被清理（SIGTERM → SIGKILL）
-            for w in workers:
-                if w.is_alive():
-                    w.terminate()
-                    w.join(timeout=10)
-                    if w.is_alive():
-                        logger.warning(f"Worker {w.name} SIGTERM 无效，发送 SIGKILL")
-                        w.kill()
-                        w.join(timeout=5)
-                # 释放进程资源
-                w.close() if hasattr(w, 'close') else None
+            for w in workers.values():  # 中途出错时还在运行的
+                w.terminate()
+                _close_worker(w)
             
             # 清理临时文件
             for temp_file in temp_files:

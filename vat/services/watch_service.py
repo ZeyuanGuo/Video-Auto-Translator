@@ -48,7 +48,7 @@ logger = setup_logger("watch_service")
 # 断网、超时、对方服务 5xx、上传通道被占用：恢复后重试就能成功，与视频或设置有问题的失败区分开
 _TEMPORARY_FAILURE = re.compile(
     r"timed? ?out|connection ?(error|reset|refused|aborted)|max retries exceeded|eof occurred"
-    r"|name resolution|bytes read, \d+ more expected|InternalServerError|RateLimitError"
+    r"|name resolution|getaddrinfo|network is unreachable|网络错误持续|bytes read, \d+ more expected|InternalServerError|RateLimitError"
     r"|upstream stream ended|(error code:|http error) 5\d\d|获取资源锁", re.IGNORECASE)
 _TEMPORARY_RETRY_FACTOR = 16  # 默认 3 次 × 16，每 30 分钟检查一次时约为一天
 

@@ -393,7 +393,7 @@ def test_gpu_worker_gives_up_card_that_stays_full(monkeypatch):
 
 
 def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatch, tmp_path):
-    started = []
+    started, closed = [], []
 
     class FakeProcess:
         name = "worker"
@@ -404,8 +404,8 @@ def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatc
         def start(self):
             gpu_id, _, results = self.args[:3]
             started.append(gpu_id)
-            if gpu_id == 1:
-                results.put({"released": True, "gpu_id": 1})
+            if len(started) <= 3:
+                results.put({"released": True, "gpu_id": gpu_id})
             else:
                 results.put({"chunk_idx": 0, "error": None,
                              "segments": [{"text": "続き", "start_time": 0, "end_time": 1000}]})
@@ -417,15 +417,25 @@ def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatc
             pass
 
         def close(self):
-            pass
+            closed.append(self.args[0])
+
+        def terminate(self):
+            raise AssertionError("已经退出的进程不需要强制结束")
+
+        kill = terminate
 
     monkeypatch.setattr(chunked_asr_module.multiprocessing, "get_context",
                         lambda method: SimpleNamespace(Queue=queue.Queue, Process=FakeProcess))
     monkeypatch.setattr(chunked_asr_module, "_get_visible_gpu_ids", lambda: [0, 1, 2])
-    # 第一次选卡时 1 号最空；它让出时 2 号最空
-    order = {(0, 1, 2): [1, 2, 0], (0, 1, 2, "again"): [2, 0, 1]}
-    monkeypatch.setattr(chunked_asr_module, "_select_worker_gpu_ids",
-                        lambda ids, minimum: order[tuple(ids) + (("again",) if started else ())])
+    # 每次让出后重新挑最空的卡；都在忙时还是同一张，继续等
+    freest = iter([1, 2, 2, 0])
+
+    def select(ids, minimum):
+        assert ids == [0, 1, 2]  # 让出的卡可以再用
+        gpu_id = next(freest)
+        return [gpu_id] + [other for other in ids if other != gpu_id]
+
+    monkeypatch.setattr(chunked_asr_module, "_select_worker_gpu_ids", select)
     monkeypatch.setattr("vat.asr.model_source.ensure_whisper_model_source_available", lambda *a, **k: None)
     monkeypatch.setattr(ChunkedASR, "_extract_whisper_init_kwargs", lambda self, whisper: {})
     audio = tmp_path / "demo.mp3"
@@ -435,7 +445,7 @@ def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatc
 
     results = chunked._asr_chunks_multiprocess([(b"fake", 0)], None, 3)
 
-    assert started == [1, 2]
+    assert started == closed == [1, 2, 2, 0]
     assert results[0].segments[0].text == "続き"
 
 

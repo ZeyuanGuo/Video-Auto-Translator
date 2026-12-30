@@ -22,7 +22,7 @@ if requirements_file.exists():
 
 setup(
     name="vat",
-    version="0.2.0",
+    version="0.2.1",
     author="VAT Team",
     author_email="",
     description="视频自动化翻译流水线系统",

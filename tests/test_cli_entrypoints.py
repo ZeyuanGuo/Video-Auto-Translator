@@ -224,6 +224,17 @@ def test_watch_command_passes_group_config_to_process_job_submitter(monkeypatch)
     assert observed["watch_run_called"] is True
 
 
+def _forget_modules(monkeypatch, *names):
+    """让这些模块在本测试里重新导入；结束后恢复原来的模块，不影响其他测试。"""
+    for name in names:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        parent, _, leaf = name.rpartition(".")
+        monkeypatch.setattr(sys.modules[parent], leaf, module, raising=False)
+        monkeypatch.delitem(sys.modules, name)
+
+
 def test_cli_help_does_not_require_pipeline_or_service_imports(monkeypatch):
     original_import = builtins.__import__
 
@@ -233,7 +244,7 @@ def test_cli_help_does_not_require_pipeline_or_service_imports(monkeypatch):
         return original_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
-    sys.modules.pop("vat.cli.commands", None)
+    _forget_modules(monkeypatch, "vat.cli.commands")
 
     commands = importlib.import_module("vat.cli.commands")
     result = CliRunner().invoke(commands.cli, ["--help"], catch_exceptions=False)
@@ -255,14 +266,14 @@ def test_pipeline_local_happy_path_does_not_eager_import_torch(monkeypatch, tmp_
         return original_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
-    for name in [
+    _forget_modules(
+        monkeypatch,
         "vat.pipeline.executor",
         "vat.pipeline",
         "vat.asr.vocal_separation.separator",
         "vat.asr.vocal_separation",
         "vat.asr",
-    ]:
-        sys.modules.pop(name, None)
+    )
     monkeypatch.setattr(
         "vat.cli.commands.get_config",
         lambda path: SimpleNamespace(
