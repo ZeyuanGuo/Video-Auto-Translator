@@ -30,7 +30,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 !define MUI_ICON "${STAGE}\..\setup.ico" ; 与程序的图标不同，桌面上不会点错
 !define MUI_UNICON "${STAGE}\app.ico"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${STAGE}\..\side.bmp"
-!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH FitControl ; 按高度缩放时，图片在有的字体下会盖住文字
 !define MUI_WELCOMEPAGE_TITLE "安装“视频翻译”"
 !define MUI_WELCOMEPAGE_TEXT "给外语视频自动加上中文字幕。$\r$\n$\r$\n点“安装”，等几分钟就好，中途不需要做任何选择。$\r$\n$\r$\n以前装过也没关系：重新安装会修复或更新程序，已有的视频和设置都会保留。"
 !define MUI_FINISHPAGE_TITLE "安装好了"

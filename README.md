@@ -75,7 +75,7 @@ vat pipeline --url "/path/to/video.mp4" --title "demo"
 ```
 
 说明：
-- 推荐环境是 Linux + Python 3.10+ + CUDA GPU + 系统级 `ffmpeg`
+- 推荐环境是 Linux + Python 3.11+（3.10 能运行，但装不了新版 yt-dlp，YouTube 下载可能失败） + CUDA GPU + 系统级 `ffmpeg`
 - 如果只是第一次验证“能否跑通”，优先使用本地视频，避免把下载、Playlist、上传、WebUI 一起引入排障
 - 第一次跑到 ASR 时，Whisper 模型会下载到 `storage.models_dir/asr.models_subdir`（默认 `./models/whisper`）；因此需要可用网络访问 HuggingFace，或提前把模型缓存放到该目录
 - 从空目录克隆到完整跑通的部署流程，见 [从零启动 VAT](docs/from_scratch_quickstart.md)
@@ -236,7 +236,7 @@ Pipeline 对处理过程中的异常采用三级分类：
 
 ### 环境要求
 
-- Python 3.10+
+- Python 3.11+
 - CUDA GPU（推荐，ASR 和硬字幕嵌入需要）
 - ffmpeg（系统级安装）
 - LLM API（断句、翻译、优化需要；支持任何 OpenAI 格式 API）

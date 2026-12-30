@@ -45,7 +45,7 @@ vat pipeline --url "/path/to/video.mp4" --title "demo"
 ```
 
 Notes:
-- Recommended environment: Linux + Python 3.10+ + CUDA GPU + system-level `ffmpeg`
+- Recommended environment: Linux + Python 3.11+ (3.10 runs, but cannot install current yt-dlp releases, so YouTube downloads may fail) + CUDA GPU + system-level `ffmpeg`
 - For the first run, prefer a local video so download / playlist / upload / WebUI are not mixed into the same debugging session
 - On the first ASR run, the Whisper model is downloaded into `storage.models_dir/asr.models_subdir` (default: `./models/whisper`); this requires working network access to HuggingFace, or a pre-populated local model cache in that directory
 - For a full clone-to-running deployment flow, see [From-Scratch VAT Quickstart](docs/from_scratch_quickstart.md)
@@ -206,7 +206,7 @@ Core principles:
 
 ### Requirements
 
-- Python 3.10+
+- Python 3.11+
 - CUDA GPU (recommended; required for ASR and hardcoded subtitle embedding)
 - ffmpeg (system-level installation)
 - LLM API (required for segmentation, translation, optimization; any OpenAI-format API)
