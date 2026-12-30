@@ -55,6 +55,11 @@ class _GpuBusy(Exception):
     """这张卡的显存被别的程序占用，需要换一张卡。"""
 
 
+def _is_out_of_memory(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return 'out of memory' in message or 'cuda' in message and 'memory' in message
+
+
 def _get_available_gpu_count() -> int:
     """Count healthy GPUs within the current CUDA visibility boundary."""
     return len(_get_visible_gpu_ids())
@@ -201,8 +206,7 @@ def _gpu_worker_loop(
             })
             
         except RuntimeError as e:
-            error_msg = str(e).lower()
-            if 'out of memory' in error_msg or 'cuda' in error_msg and 'memory' in error_msg:
+            if _is_out_of_memory(e):
                 # OOM：chunk 重回队列，释放这张卡
                 worker_logger.warning(
                     f"GPU {gpu_id} Chunk {chunk_idx} OOM (重试 {retry_count}/{_OOM_MAX_RETRIES})"
@@ -265,7 +269,7 @@ def _load_model_with_memory_check(
     worker_logger,
 ):
     """
-    在加载模型前检查 GPU 显存，显存不足时等待，超过 _BUSY_GPU_WAIT_SEC 抛出 _GpuBusy。
+    在加载模型前检查 GPU 显存，显存不足时等待，超过 _BUSY_GPU_WAIT_SEC 或加载时仍不够就抛出 _GpuBusy。
     
     此函数在取 chunk 之前调用，worker 此时不持有任何 chunk，
     因此等待期间不会阻塞其他 worker 处理队列中的 chunk。
@@ -306,7 +310,10 @@ def _load_model_with_memory_check(
         try:
             asr._ensure_model_loaded()
             break
-        except (OSError, Exception) as e:
+        except Exception as e:
+            if _is_out_of_memory(e):  # 检查之后、加载之前，显存被别的程序占走了
+                worker_logger.warning(f"GPU {gpu_id} 加载模型时显存不足，换一张卡")
+                raise _GpuBusy(gpu_id) from e
             error_msg = str(e).lower()
             is_network_error = any(kw in error_msg for kw in [
                 'ssl', 'connection', 'timeout', 'max retries', 'urlopen',

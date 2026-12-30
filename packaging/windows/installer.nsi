@@ -34,7 +34,8 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 !define MUI_WELCOMEPAGE_TITLE "安装“视频翻译”"
 !define MUI_WELCOMEPAGE_TEXT "给外语视频自动加上中文字幕。$\r$\n$\r$\n点“安装”，等几分钟就好，中途不需要做任何选择。$\r$\n$\r$\n以前装过也没关系：重新安装会修复或更新程序，已有的视频和设置都会保留。"
 !define MUI_FINISHPAGE_TITLE "安装好了"
-!define MUI_FINISHPAGE_TEXT "以后双击桌面上的“视频翻译”图标就能打开。$\r$\n$\r$\n第一次打开会自动下载需要的文件，请保持电脑联网。$\r$\n$\r$\n如果浏览器先显示它自己的欢迎页，按提示点完，就能看到“视频翻译”的网页。"
+!define MUI_FINISHPAGE_TEXT "以后双击桌面上的“视频翻译”图标就能打开。$\r$\n$\r$\n第一次打开会自动下载需要的文件，请保持电脑联网。$\r$\n$\r$\n如果先看到浏览器的欢迎页，按提示点完就行。"
+!define MUI_FINISHPAGE_TEXT_LARGE ; 默认的高度放不下三段话
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "现在打开"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenProgram

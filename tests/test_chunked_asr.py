@@ -392,6 +392,29 @@ def test_gpu_worker_gives_up_card_that_stays_full(monkeypatch):
     assert results.get_nowait() == {"released": True, "gpu_id": 2}
 
 
+def test_gpu_worker_gives_up_card_taken_while_loading(monkeypatch):
+    """检查时显存够，加载时已被别的程序占走：换一张卡，不能让整个识别失败。"""
+    from vat.asr import whisper_wrapper
+    results = queue.Queue()
+
+    class NoRoom:
+        def __init__(self, **_options):
+            pass
+
+        def _ensure_model_loaded(self):
+            raise RuntimeError(whisper_wrapper.format_whisper_model_load_error(
+                "large-v3", "/models", RuntimeError("CUDA failed with error out of memory")))
+
+    monkeypatch.setattr("vat.utils.gpu.set_cuda_visible_devices", lambda gpu_id: None)
+    monkeypatch.setattr("vat.utils.gpu.check_gpu_free_memory", lambda gpu_id, minimum: True)
+    monkeypatch.setattr(whisper_wrapper, "WhisperASR", NoRoom)
+
+    chunked_asr_module._gpu_worker_loop(2, queue.Queue(), results, {}, "ja", 8000)
+
+    assert results.get_nowait() == {"released": True, "gpu_id": 2}
+    assert results.empty()
+
+
 def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatch, tmp_path):
     started, closed = [], []
 
