@@ -66,7 +66,7 @@ class DirectURLDownloader(BaseDownloader):
             self.proxy_candidates = [proxy]
         self.trust_env = bool(trust_env)
         self.timeout = timeout
-        self.lock_db_path = str(Path(lock_db_path).expanduser()) if lock_db_path else ""
+        self.lock_db_path = str(lock_db_path or "")  # 可能是数据库地址，不能当成路径处理
         self.download_cooldown = float(download_cooldown or 0)
         self.max_concurrent_downloads = int(max_concurrent_downloads)
         if self.max_concurrent_downloads < 1:

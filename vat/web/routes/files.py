@@ -16,6 +16,15 @@ from vat.web.deps import get_db
 router = APIRouter(prefix="/api/files", tags=["files"])
 
 
+def _file_in(output_dir: str, filename: str) -> Path:
+    """视频目录里的文件，不接受用 .. 跳到目录外面。原片可以是链接，所以按写出来的路径判断。"""
+    directory = Path(os.path.abspath(output_dir))
+    target = Path(os.path.abspath(directory / filename))
+    if directory not in target.parents:
+        raise HTTPException(403, "Access denied")
+    return target
+
+
 def ranged_file_response(file_path: Path, request: Request, media_type: str):
     """
     支持 HTTP Range 请求的文件响应（用于视频/音频 seek）
@@ -72,7 +81,7 @@ class SaveFileRequest(BaseModel):
 
 
 @router.get("/view/{video_id}/{filename:path}")
-async def view_file(video_id: str, filename: str, request: Request, db: Database = Depends(get_db)):
+def view_file(video_id: str, filename: str, request: Request, db: Database = Depends(get_db)):
     """
     查看文件内容
     
@@ -87,14 +96,7 @@ async def view_file(video_id: str, filename: str, request: Request, db: Database
     if not video.output_dir:
         raise HTTPException(404, "Video output directory not set")
     
-    output_dir = Path(video.output_dir)
-    target_file = output_dir / filename
-    
-    # 安全检查：确保在 output_dir 内
-    try:
-        target_file.resolve().relative_to(output_dir.resolve())
-    except ValueError:
-        raise HTTPException(403, "Access denied")
+    target_file = _file_in(video.output_dir, filename)
     
     if not target_file.exists():
         raise HTTPException(404, "File not found")
@@ -147,7 +149,7 @@ async def view_file(video_id: str, filename: str, request: Request, db: Database
 
 
 @router.put("/save/{video_id}/{filename:path}")
-async def save_file(video_id: str, filename: str, request: SaveFileRequest, db: Database = Depends(get_db)):
+def save_file(video_id: str, filename: str, request: SaveFileRequest, db: Database = Depends(get_db)):
     """
     保存文件（仅支持文本文件）
     """
@@ -180,8 +182,10 @@ async def save_file(video_id: str, filename: str, request: SaveFileRequest, db: 
     backup_path = target_file.with_suffix(target_file.suffix + ".bak")
     shutil.copy(target_file, backup_path)
     
-    # 写入新内容
-    target_file.write_text(request.content, encoding="utf-8")
+    # 写好再替换，写到一半断开时原来的内容不受影响
+    staged = target_file.with_name(f".{target_file.name}.saving")
+    staged.write_text(request.content, encoding="utf-8")
+    os.replace(staged, target_file)
     
     return {
         "status": "saved",
@@ -191,7 +195,7 @@ async def save_file(video_id: str, filename: str, request: SaveFileRequest, db: 
 
 
 @router.get("/download/{video_id}/{filename:path}")
-async def download_file(video_id: str, filename: str, db: Database = Depends(get_db)):
+def download_file(video_id: str, filename: str, db: Database = Depends(get_db)):
     """下载文件"""
     
     video = db.get_video(video_id)
@@ -201,14 +205,7 @@ async def download_file(video_id: str, filename: str, db: Database = Depends(get
     if not video.output_dir:
         raise HTTPException(404, "Video output directory not set")
     
-    output_dir = Path(video.output_dir)
-    target_file = output_dir / filename
-    
-    # 安全检查
-    try:
-        target_file.resolve().relative_to(output_dir.resolve())
-    except ValueError:
-        raise HTTPException(403, "Access denied")
+    target_file = _file_in(video.output_dir, filename)
     
     if not target_file.exists():
         raise HTTPException(404, "File not found")

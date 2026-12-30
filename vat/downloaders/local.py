@@ -7,11 +7,14 @@
 3. 通过 ffprobe 提取视频元数据
 4. 从文件名推导标题（如果未手动指定）
 """
+import filecmp
 import hashlib
+import os
 from pathlib import Path
 from typing import Dict, Any, Optional, Set
 
 from .base import BaseDownloader
+from vat.utils.downloads import file_sha256
 from vat.utils.logger import setup_logger
 
 logger = setup_logger("downloader.local")
@@ -39,6 +42,22 @@ def generate_content_based_id(file_path: Path) -> str:
         hasher.update(f.read(1024 * 1024))  # 前 1MB
     hasher.update(str(file_path.stat().st_size).encode())
     return hasher.hexdigest()[:16]
+
+
+def local_video_id(file_path: Path, db) -> str:
+    """本地视频在这个库里的编号。
+
+    同一台设备录的视频可能开头和大小都一样、内容不同。编号已经被占用时核对完整内容，确实是
+    另一个视频就按完整内容另外编号。
+    """
+    video_id = generate_content_based_id(file_path)
+    existing = db.get_video(video_id)
+    if existing is None or "://" in (existing.source_url or ""):
+        return video_id
+    known = Path(existing.source_url)
+    if not known.is_file() or known.samefile(file_path) or filecmp.cmp(known, file_path, shallow=False):
+        return video_id
+    return file_sha256(file_path)[:16]
 
 
 class LocalImporter(BaseDownloader):
@@ -90,7 +109,7 @@ class LocalImporter(BaseDownloader):
         duration = probe_data.get('duration', 0) if probe_data else 0
         
         if not duration:
-            logger.warning(f"ffprobe 未能提取时长: {source_path}")
+            raise ValueError(f"无法读取视频时长，文件可能不完整或不是视频: {source_path.name}")
         
         # 标题：手动指定 > 文件名 stem
         title = kwargs.get('title', '') or source_path.stem
@@ -138,9 +157,16 @@ class LocalImporter(BaseDownloader):
         
         # 尝试软链接
         try:
-            link_path.symlink_to(source_path)
-            logger.debug(f"创建软链接: {link_path} -> {source_path}")
-            return
+            storage_root = link_path.parent.parent
+            if storage_root in source_path.parents:  # 相对链接在挂载位置不同的机器上也能打开
+                link_path.symlink_to(os.path.relpath(source_path, link_path.parent))
+            else:
+                link_path.symlink_to(source_path)
+            if link_path.exists():  # 有的系统会报告成功，实际没有建出来
+                logger.debug(f"创建软链接: {link_path} -> {source_path}")
+                return
+            link_path.unlink(missing_ok=True)
+            raise OSError("链接建好后打不开")
         except OSError as e:
             logger.warning(f"软链接失败（可能跨文件系统）: {e}，尝试硬链接")
         

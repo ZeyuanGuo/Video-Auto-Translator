@@ -92,8 +92,10 @@ class ChunkMerger:
                 overlap_duration,
             )
 
-        assert merged_segments, "逻辑错误: 合并后的 segments 为空"
-        
+        if not merged_segments:
+            logger.info("所有分块都没有识别到人声")
+            return ASRData([])
+
         # 最终一致性检查：时间戳应该是递增的
         for i in range(1, len(merged_segments)):
             assert merged_segments[i].start_time >= merged_segments[i-1].start_time, \

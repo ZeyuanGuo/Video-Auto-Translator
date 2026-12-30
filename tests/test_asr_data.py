@@ -433,3 +433,10 @@ High Five！
         assert asr.segments[4].translated_text == "在无数星辰之中"
         assert asr.segments[6].text == "ハイファイブ!"
         assert asr.segments[6].translated_text == "High Five！"
+
+
+def test_original_only_ass_keeps_each_line_once():
+    """没有译文的字幕写成 ASS 再读回来，每句话仍然只有一条。"""
+    lines = ASRData([ASRDataSeg("今日はいい天気", 0, 2000), ASRDataSeg("そうですね", 2000, 4000)])
+    again = ASRData.from_ass(lines.to_ass())
+    assert [seg.text for seg in again.segments] == ["今日はいい天気", "そうですね"]

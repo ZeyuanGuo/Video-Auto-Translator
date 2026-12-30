@@ -355,7 +355,7 @@ async def add_video(
 
 
 @router.delete("/{video_id}")
-async def delete_video(
+def delete_video(
     video_id: str, 
     delete_all_files: bool = False,
     db: Database = Depends(get_db)
@@ -368,28 +368,14 @@ async def delete_video(
             - False（默认）：只删除处理产物，保留原始视频/音频/字幕
             - True：删除整个输出目录
     """
-    from pathlib import Path
-    import shutil
-    from vat.utils.file_ops import delete_processed_files
-    
     video = db.get_video(video_id)
     if not video:
         raise HTTPException(404, "Video not found")
     
-    deleted_files = []
-    
-    # 处理文件删除
-    if video.output_dir:
-        output_dir = Path(video.output_dir)
-        if output_dir.exists():
-            if delete_all_files:
-                # 删除整个目录
-                shutil.rmtree(output_dir)
-                deleted_files.append(str(output_dir))
-            else:
-                # 只删除处理产物，保留原始下载文件
-                # 安全策略：只有明确识别为处理产物的才删除，其他一律保留
-                deleted_files = delete_processed_files(output_dir)
+    # 存储没有连接时不删记录，否则文件会成为无人认领的残留
+    db.require_storage()
+    # 默认只删除明确识别为处理产物的文件，其他一律保留
+    deleted_files = db.storage.delete_video(video_id, include_source=delete_all_files, source=video.source_url)
     
     # 删除数据库记录
     db.delete_video(video_id)
@@ -436,7 +422,7 @@ async def retranslate_video_info(video_id: str, db: Database = Depends(get_db)):
         raise HTTPException(400, "视频缺少标题信息，无法翻译")
     
     # 提交异步翻译任务（force=True 强制覆盖已有翻译）
-    service = PlaylistService(db)
+    service = get_playlist_service(db)
     service._submit_translate_task(video_id, video_info, force=True)
     
     return {"status": "submitted", "video_id": video_id, "message": "翻译任务已提交，刷新页面查看结果"}
@@ -460,7 +446,7 @@ async def fetch_source_info(
 
 
 @router.get("/{video_id}/files")
-async def get_video_files(video_id: str, db: Database = Depends(get_db)):
+def get_video_files(video_id: str, db: Database = Depends(get_db)):
     """获取视频相关文件列表"""
     from pathlib import Path
     
@@ -471,6 +457,7 @@ async def get_video_files(video_id: str, db: Database = Depends(get_db)):
     if not video.output_dir:
         return {"files": []}
     
+    db.require_storage()
     output_dir = Path(video.output_dir)
     if not output_dir.exists():
         return {"files": []}

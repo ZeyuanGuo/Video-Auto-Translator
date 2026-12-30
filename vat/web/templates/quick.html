@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="renderer" content="webkit"><meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+<title>视频翻译</title>
+<link rel="stylesheet" href="/static/easy.css">
+</head>
+<body{% if in_container %} data-container{% endif %}>
+<main>
+<header><b>视频翻译</b><nav><a href="/start">设置</a><a href="/?all=1">全部功能</a>{% if not in_container %}<a href="#" id="quit">退出程序</a>{% endif %}</nav></header>
+
+<section class="card" id="storage" hidden>
+    <h2>找不到存放视频的文件夹</h2>
+    <p>以前处理过的视频都放在里面。如果它在移动硬盘上，请接好硬盘后点“重试”。</p>
+    <div class="row"><button id="storage-retry">重试</button><button class="plain" id="storage-new">是我删掉的，重新建一个</button></div>
+</section>
+
+<section class="card" id="new">
+    <h1>给视频加上中文字幕</h1>
+    <label id="drop">
+        <input id="file" type="file" disabled aria-label="选择视频" accept=".mp4,.mkv,.webm,.avi,.mov,.flv,.ts,.m4v">
+        <strong id="name">把视频拖到这里，或者点一下选择</strong>
+        <small id="size">支持 MP4、MKV、MOV、AVI 等常见格式</small>
+    </label>
+
+    <fieldset id="options">
+    <div class="field">
+        <label for="language">视频里说的是</label>
+        <select id="language">{% for code, name in languages %}<option value="{{ code }}">{{ name }}</option>{% endfor %}</select>
+    </div>
+
+    <div class="choices">
+        <label><input type="radio" name="translate" value="yes" checked>翻译成中文<small id="need-service" hidden>要先设置翻译服务</small></label>
+        <label><input type="radio" name="translate" value="no">只要原文字幕<small>视频里说什么就写什么</small></label>
+    </div>
+    <div class="choices">
+        <label><input type="radio" name="burn" value="yes" checked>带字幕的视频<small>可以直接播放和分享</small></label>
+        <label><input type="radio" name="burn" value="no">只要字幕文件<small>更快，用来自己剪辑</small></label>
+    </div>
+    </fieldset>
+
+    <div class="row"><button class="wide" id="start" disabled>开始</button></div>
+    <div id="upload" hidden><div class="bar"><i id="upload-bar"></i></div><div class="row"><small id="upload-text"></small><button class="plain small" id="cancel">取消</button></div></div>
+    <div class="notice" id="result" role="status" hidden></div>
+</section>
+
+<section class="card" id="recent" hidden>
+    <h2>我的视频</h2>
+    <div id="videos"></div>
+</section>
+</main>
+<script src="/static/easy.js"></script>
+<script>
+let selected = null, freeBytes = 0, known = false, busy = false; // known：已经查到能不能翻译、磁盘还剩多少
+let uploading = null;
+const chosen = name => document.querySelector(`[name=${name}]:checked`).value === "yes";
+const formats = $("file").accept.split(",");
+
+function showStart() { $("start").disabled = busy || !known || !selected; }
+
+function choose(file) {
+    if (busy || !known || !file) return;
+    const format = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+    selected = null;
+    showStart();
+    if (!formats.includes(format)) return notice($("result"), "这不是能处理的视频。请选择 MP4、MKV、MOV、AVI 等格式的视频文件。", "bad");
+    if (!file.size) return notice($("result"), "这个文件是空的，请换一个。", "bad");
+    if (file.size * 2.5 > freeBytes) return notice($("result"),
+        `磁盘空间不够：处理这个视频大约需要 ${gigabytes(file.size * 2.5)}，现在只剩 ${gigabytes(freeBytes)}。请清理一些文件后刷新页面。`, "bad");
+    selected = file;
+    $("name").textContent = file.name;
+    $("size").textContent = `${gigabytes(file.size)}　点一下可以换一个`;
+    showStart();
+    notice($("result"), "");
+}
+const gigabytes = size => size < 1024 ** 3 ? `${Math.max(1, Math.round(size / 1024 ** 2))} MB` : `${(size / 1024 ** 3).toFixed(1)} GB`;
+
+$("file").onchange = () => choose($("file").files[0]);
+$("drop").ondragover = event => { event.preventDefault(); $("drop").classList.add("active"); };
+$("drop").ondragleave = () => $("drop").classList.remove("active");
+$("drop").ondrop = event => {
+    event.preventDefault();
+    $("drop").classList.remove("active");
+    if (event.dataTransfer.files.length > 1) return notice($("result"), "请一次放一个视频。", "bad");
+    choose(event.dataTransfer.files[0]);
+};
+// 拖偏了也不要让浏览器直接打开视频、离开这个页面
+window.ondragover = window.ondrop = event => event.preventDefault();
+
+function upload(file) {
+    return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest(), body = new FormData();
+        let moved = Date.now(), stuck = false;
+        const watch = setInterval(() => { if (Date.now() - moved > 60000) { stuck = true; request.abort(); } }, 5000);
+        request.onloadend = () => { clearInterval(watch); uploading = null; };
+        request.upload.onload = () => clearInterval(watch);  // 传完后服务端还要保存一会儿
+        request.onabort = () => reject(new Problem(stuck ? "很久没有读到新的内容，已经停下。请检查放视频的磁盘和网络，再点“开始”。" : "已取消。"));
+        uploading = request;
+        body.append("file", file);
+        request.open("POST", "/api/videos/upload-file");
+        request.upload.onprogress = event => {
+            moved = Date.now();
+            const percent = Math.floor(event.loaded * 100 / event.total);
+            $("upload-bar").style.width = percent + "%";
+            $("upload-text").textContent = percent < 100 ? `正在读取视频 ${percent}%` : "正在保存…";
+        };
+        request.onerror = () => reject(new Problem("视频没有读取成功。程序可能已经关闭，" + REOPEN));
+        request.onload = () => {
+            let data = {};
+            try { data = JSON.parse(request.responseText); } catch (error) { /* 交给下面统一处理 */ }
+            request.status < 400 ? resolve(data.server_path) : reject(problemFrom(data, request.status));
+        };
+        request.send(body);
+    });
+}
+
+$("cancel").onclick = () => uploading && uploading.abort();
+
+$("start").onclick = async () => {
+    // 点下去的这一刻就把选择定下来，之后上传多久都不受影响
+    const file = selected, choices = {name: file.name, language: $("language").value,
+        translate: chosen("translate"), burn: chosen("burn")};
+    busy = true;
+    showStart();
+    $("file").disabled = $("options").disabled = true;
+    $("upload-bar").style.width = 0;
+    $("upload-text").textContent = "正在读取视频";
+    $("upload").hidden = $("cancel").hidden = false;
+    notice($("result"), "");
+    let submitted = false;
+    try {
+        const server_path = await upload(file);
+        $("cancel").hidden = true;
+        await api("/api/quick", {server_path, ...choices});
+        submitted = true;
+    } catch (error) {
+        notice($("result"), error.message, "bad", error.action);
+    }
+    if (submitted) {
+        selected = null;
+        $("file").value = "";
+        $("name").textContent = "把下一个视频拖到这里，或者点一下选择";
+        $("size").textContent = "正在处理的视频在下面";
+    }
+    $("upload").hidden = true;
+    $("file").disabled = $("options").disabled = busy = false;
+    showStart();
+    if (!submitted) return;
+    try {
+        await showVideos();
+        $("recent").scrollIntoView({behavior: "smooth", block: "start"});
+    } catch (error) { /* 已经提交成功，列表过两秒会自己刷新 */ }
+};
+
+function act(label, plain, run) {
+    const button = make("button", {className: "small" + (plain ? " plain" : ""), textContent: label});
+    button.onclick = async () => {
+        button.disabled = true;
+        try { await run(); await showVideos(); }
+        catch (error) { notice($("result"), error.message, "bad", error.action); $("result").scrollIntoView({block: "center"}); }
+        button.disabled = false;
+    };
+    return button;
+}
+
+function videoCard(video) {
+    const url = "/api/quick/" + encodeURIComponent(video.id);
+    const card = make("div", {className: "video"}, make("b", {textContent: video.title})), row = make("div", {className: "row"});
+    card.dataset.state = video.state;
+    if (video.state === "running") {
+        const bar = make("div", {className: "bar"}, make("i"));
+        bar.firstChild.style.width = video.percent + "%";
+        card.append(bar, make("small", {textContent: `${video.message}　总进度 ${video.percent}%`}));
+        row.append(act("停止", true, () => api(url + "/stop", {})));
+    } else if (video.state === "done") {
+        card.append(make("p", {className: "hint", textContent: video.message}));
+        video.files.forEach((file, index) => row.append(make("a", {
+            className: "button small" + (index ? " plain" : ""), href: `${url}/download/${file.kind}`, textContent: file.label})));
+    } else {
+        const box = make("div", {});
+        notice(box, video.problem.message, "bad", video.problem.action);
+        card.append(box);
+        if (video.problem.can_continue) row.append(act(video.problem.continue_label || "继续", false, () => api(url + "/resume", {})));
+        if (video.problem.detail) row.append(copyButton(`${video.problem.message}\n\n${video.problem.detail}`));
+    }
+    if (video.state !== "running") row.append(act("删除", true, async () => {
+        if (confirm(`删除“${video.title}”的字幕和成品吗？您电脑上原来的视频不会动。`)) await api(url, undefined, "DELETE");
+    }));
+    card.append(row);
+    return card;
+}
+
+let shown = "";
+async function showVideos() {
+    const {videos} = await api("/api/quick");
+    $("recent").hidden = !videos.length;
+    const text = JSON.stringify(videos);
+    if (text === shown) return;  // 没有变化就不重画，避免展开的内容被收起
+    shown = text;
+    $("videos").replaceChildren(...videos.map(videoCard));
+}
+
+async function showState() {
+    const state = await api("/api/setup/state");
+    if (!state.environment.ready) { location.replace("/start"); return; }
+    freeBytes = state.free_bytes;
+    const missing = state.storage !== "ready";
+    $("storage").hidden = !missing;
+    $("new").hidden = missing;
+    const yes = document.querySelector("[name=translate][value=yes]");
+    if (!state.translation.configured) {
+        yes.disabled = true;
+        document.querySelector("[name=translate][value=no]").checked = true;
+        $("need-service").hidden = false;
+        $("need-service").replaceChildren("要先", make("a", {href: "/start#translation", textContent: "设置翻译服务"}));
+    }
+    known = true;
+    $("file").disabled = false;
+}
+$("storage-retry").onclick = () => location.reload();
+$("storage-new").onclick = async () => {
+    try { await api("/api/setup/new-storage", {}); location.reload(); }
+    catch (error) { alert(error.message); }
+};
+
+(async function loop() {
+    try {
+        if (!known) {
+            await showState();
+            notice($("result"), "");
+        }
+        if (!busy) await showVideos();
+    } catch (error) {
+        notice($("result"), error.message, "bad", error.action);
+    }
+    setTimeout(loop, 2000);
+})();
+</script>
+</body>
+</html>

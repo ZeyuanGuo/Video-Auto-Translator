@@ -1,0 +1,9 @@
+# 只把程序本身放进镜像；config.yaml、密钥、数据库和视频不会被带进去。新增网页文件不用改这里。
+**
+!vat/**
+!config/default.yaml
+!config/upload.yaml
+!packaging/requirements.lock
+!LICENSE
+**/__pycache__
+**/*.bak

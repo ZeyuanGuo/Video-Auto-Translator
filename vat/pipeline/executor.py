@@ -6,6 +6,7 @@ import os
 import re
 import json
 import logging
+import shutil
 import hashlib
 import traceback
 import tempfile
@@ -28,7 +29,9 @@ from ..embedder import FFmpegWrapper
 from ..media import extract_audio_ffmpeg
 from ..utils.cache_metadata import CacheMetadata, WHISPER_KEY_CONFIGS, SPLIT_KEY_CONFIGS
 from ..utils.cache import disable_cache, enable_cache
+from ..utils.file_ops import matches_recorded_file
 from ..utils.logger import setup_logger, set_video_id
+from ..utils.resource_lock import resource_lock
 from .exceptions import PipelineError, ASRError, TranslateError, EmbedError, DownloadError, UploadError
 from .progress import ProgressTracker, ProgressEvent
 
@@ -98,6 +101,23 @@ def _request_for_stage(config: Config, stage: str):
         url, proxies={"http": proxy, "https": proxy} if proxy else None, **kwargs
     )
 
+def apply_quick_options(config: Config, options: Optional[Dict[str, Any]]) -> None:
+    """按“快捷翻译”页面为这个视频选的语言和是否翻译调整设置。"""
+    if not options:
+        return
+    language = options.get("language") or ""
+    config.asr.language = language
+    config.translator.source_language = language
+    config.asr.postprocessing.enable_japanese_processing = language in ("", "ja")
+    if not options.get("translate", True):
+        # 只要原文字幕：断句、优化和翻译都不调用翻译服务
+        config.asr.split.enable = False
+        config.translator.llm.optimize.enable = False
+        config.translator.skip_translate = True
+        config.downloader.scene_identify.enable = False
+        config.downloader.video_info_translate.enable = False
+
+
 class VideoProcessor:
     """单个视频的完整处理流程"""
     
@@ -154,8 +174,11 @@ class VideoProcessor:
         self.video = self.db.get_video(video_id)
         if not self.video:
             raise ValueError(f"视频不存在: {video_id}")
+        apply_quick_options(self.config, (self.video.metadata or {}).get("quick"))
         
-        # 输出目录：由 config.storage.output_dir / video_id 计算（不再依赖数据库存储）
+        # 输出目录由存储层给出；存储没有连接时在这里等它恢复，不往空挂载点里写
+        self.db.require_storage(wait=True)
+        self.storage = self.db.storage
         self.output_dir = Path(self.video.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
@@ -394,6 +417,10 @@ class VideoProcessor:
                 num_speakers=self.config.asr.num_speakers,
                 min_speakers=self.config.asr.min_speakers,
                 max_speakers=self.config.asr.max_speakers,
+                # 自动回退
+                allow_cpu_fallback=self.config.gpu.allow_cpu_fallback,
+                min_free_memory_mb=self.config.gpu.min_free_memory_mb,
+                wait_for_gpu=True,
             )
         return self._asr
     
@@ -568,10 +595,18 @@ class VideoProcessor:
             
         Note:
             force 参数统一在构造函数中设置，process() 不再接受。
+            同一个视频同一时刻只由一个进程处理，不论在哪台机器上；后来的等前一个做完，再跳过已完成的步骤。
         """
         # 设置当前上下文的 video_id
         set_video_id(self.video_id)
-        
+        with resource_lock(
+            self.db.db_path, f"video:{self.video_id}", timeout_seconds=86400, lock_ttl_seconds=7 * 86400,
+            on_wait=lambda: self.progress_callback("这个视频正在由另一个任务处理，等它结束后继续"),
+        ) as self._video_lock:
+            self.video = self.db.get_video(self.video_id) or self.video  # 等待期间可能有更新
+            return self._process(steps)
+
+    def _process(self, steps: Optional[List[str]]) -> bool:
         all_success = True
         try:
             # 自动应用 playlist 级别的 custom prompt 覆写
@@ -643,6 +678,9 @@ class VideoProcessor:
 
             # 执行每个步骤（try/finally 确保 config 恢复，即使发生未预期的异常）
             for step_name in steps:
+                if self._video_lock.lost:
+                    self.progress_callback("与数据库断开太久，这个视频已由另一台机器接手，这里不再继续")
+                    return False
                 try:
                     step = TaskStep(step_name)
                     is_passthrough = step_name in self._passthrough_stages
@@ -838,10 +876,21 @@ class VideoProcessor:
                 download_kwargs['title'] = self.video.title
             download_kwargs['progress_callback'] = self.progress_callback
         
+        # 本地文件只建链接，直接放在视频目录；在线下载的过程文件由存储层决定放在哪
+        download_dir = self.output_dir
+        if self.video.source_type != SourceType.LOCAL:
+            download_dir = self.storage.download_dir(self.video_id)
+        if self.video.source_type == SourceType.YOUTUBE and download_dir != self.output_dir and download_dir.is_dir():
+            # 上次下载完、还没搬进存储就中断了。yt-dlp 看到完整的文件会直接跳过，所以删掉重新下载；
+            # 没下完的分片（名字里还有 .f399 这样的格式编号）留着续传。
+            for leftover in download_dir.iterdir():
+                if leftover.suffix in (".mp4", ".webm", ".mkv") and "." not in leftover.stem:
+                    leftover.unlink()
+        
         try:
             result = self.downloader.download(
                 self.video.source_url,
-                self.output_dir,
+                download_dir,
                 **download_kwargs
             )
         except Exception as e:
@@ -911,16 +960,18 @@ class VideoProcessor:
         # prevents _find_video_file() from selecting an older original.mp4
         # when a replacement download uses another container extension.
         canonical_source = self.output_dir / f"original{video_path.suffix.lower()}"
+        subtitle_files = result.get("subtitles") or {}
+        for lang, path in subtitle_files.items():
+            if Path(path).parent != self.output_dir:
+                self.storage.publish(path, self.output_dir / Path(path).name, self.progress_callback)
+                subtitle_files[lang] = self.output_dir / Path(path).name
         if video_path.resolve() != canonical_source.resolve():
-            import shutil
-            staged_source = canonical_source.with_name(
-                f".{canonical_source.name}.part"
-            )
-            shutil.copy2(video_path, staged_source)
-            os.replace(staged_source, canonical_source)
+            self.storage.publish(video_path, canonical_source, self.progress_callback)
         for old_source in self.output_dir.glob("original.*"):
             if old_source != canonical_source and old_source.is_file():
                 old_source.unlink()
+        if download_dir != self.output_dir:  # 成品已在存储里，本机的过程文件不再需要
+            shutil.rmtree(download_dir, ignore_errors=True)
         
         # 报告进度：视频下载完成 (60%)
         if self._progress_tracker:
@@ -979,32 +1030,30 @@ class VideoProcessor:
         
         # === Step 5: 场景识别（需要 title） ===
         if title:
-            self.progress_callback("正在识别视频场景...")
-            try:
-                from vat.llm.scene_identifier import SceneIdentifier
-                
-                si_cfg = self.config.downloader.scene_identify
-                identifier = SceneIdentifier(
-                    model=si_cfg.model or self.config.llm.model,
-                    api_key=si_cfg.api_key,
-                    base_url=si_cfg.base_url,
-                    proxy=self.config.get_stage_proxy_for_client("scene_identify") or "",
-                )
-                description = metadata.get('description', '')
-                scene_info = identifier.detect_scene(title, description)
-                
-                metadata['scene'] = scene_info['scene_id']
-                metadata['scene_name'] = scene_info['scene_name']
-                metadata['scene_auto_detected'] = scene_info['auto_detected']
-                
-                self.progress_callback(
-                    f"场景识别: {scene_info['scene_name']} ({scene_info['scene_id']})"
-                )
-            except Exception as e:
-                self.logger.error(f"场景识别异常: {e}")
-                metadata['scene'] = 'chatting'
-                metadata['scene_name'] = '闲聊直播'
-                metadata['scene_auto_detected'] = False
+            scene_info = {'scene_id': 'chatting', 'scene_name': '闲聊直播', 'auto_detected': False}
+            if self.config.is_stage_llm_available("scene_identify"):
+                self.progress_callback("正在识别视频场景...")
+                try:
+                    from vat.llm.scene_identifier import SceneIdentifier
+
+                    si_cfg = self.config.downloader.scene_identify
+                    identifier = SceneIdentifier(
+                        model=si_cfg.model or self.config.llm.model,
+                        api_key=si_cfg.api_key,
+                        base_url=si_cfg.base_url,
+                        proxy=self.config.get_stage_proxy_for_client("scene_identify") or "",
+                    )
+                    scene_info = identifier.detect_scene(title, metadata.get('description', ''))
+                    self.progress_callback(
+                        f"场景识别: {scene_info['scene_name']} ({scene_info['scene_id']})"
+                    )
+                except Exception as e:
+                    self.logger.error(f"场景识别异常: {e}")
+            else:
+                self.logger.info("翻译服务没有启用，使用默认场景")
+            metadata['scene'] = scene_info['scene_id']
+            metadata['scene_name'] = scene_info['scene_name']
+            metadata['scene_auto_detected'] = scene_info['auto_detected']
             
             # 存储完整的视频信息副本（不论场景识别成功与否）
             metadata['_video_info'] = {
@@ -1076,7 +1125,7 @@ class VideoProcessor:
             metadata=metadata
         )
         
-        self._progress_with_tracker(f"下载完成: {result['video_path']}")
+        self._progress_with_tracker(f"下载完成: {canonical_source}")
         return True
     
     def _download_thumbnail(self, thumbnail_url: str) -> None:
@@ -1160,6 +1209,9 @@ class VideoProcessor:
         video_metadata = self.video.metadata or {}
         subtitle_source = video_metadata.get('subtitle_source', 'asr')
         manual_sub_path = video_metadata.get('manual_subtitle_path')
+        if manual_sub_path:
+            # 只取文件名：记录之后存储可能换过位置
+            manual_sub_path = self.output_dir / str(manual_sub_path).replace("\\", "/").rsplit("/", 1)[-1]
         
         if subtitle_source == 'manual' and manual_sub_path and Path(manual_sub_path).exists():
             self._progress_with_tracker(f"✓ 使用人工字幕，跳过ASR: {manual_sub_path}")
@@ -1202,9 +1254,8 @@ class VideoProcessor:
                     self._progress_with_tracker("开始人声分离（去除BGM）...")
                     
                     # 确保原始音频已提取
-                    if not audio_file.exists():
-                        self._progress_with_tracker("提取音频...")
-                        self._extract_audio(video_file, audio_file)
+                    self._progress_with_tracker("提取音频...")
+                    self._extract_audio(video_file, audio_file)
                     
                     # 执行人声分离
                     try:
@@ -1252,21 +1303,17 @@ class VideoProcessor:
             else:
                 self._progress_with_tracker(f"运行 Whisper 语音识别... (音频: {asr_audio_file.name})")
                 
-                # Whisper 进度回调（解析 chunk 完成消息以更新进度条）
+                # Whisper 进度回调：从“已识别 35% ……”更新进度条
                 def whisper_progress(msg):
-                    # 解析 chunked_asr 的 "已完成 X/Y 块" 消息
-                    m = re.search(r'已完成 (\d+)/(\d+) 块', msg)
+                    m = re.match(r'已识别 (\d+)%', msg)
                     if m and self._progress_tracker:
-                        completed, total = int(m.group(1)), int(m.group(2))
                         stage_prog = self._progress_tracker._stage_progress.get('whisper')
                         if stage_prog:
-                            stage_prog.total_items = total
-                            stage_prog.completed_items = completed
+                            stage_prog.base_progress = int(m.group(1)) / 100
                     self._progress_with_tracker(msg, component_name="whisper_asr")
                 
                 # 确保音频文件存在
-                if not asr_audio_file.exists():
-                    # 需要从视频提取音频
+                if asr_audio_file == audio_file or not asr_audio_file.exists():
                     self._progress_with_tracker("提取音频...")
                     self._extract_audio(video_file, audio_file)
                     asr_audio_file = audio_file
@@ -1422,7 +1469,7 @@ class VideoProcessor:
     
     def _extract_audio(self, video_path: Path, audio_path: Path) -> None:
         """
-        从视频中提取音频
+        从视频中提取音频；已有完整的音频时直接使用
         
         Args:
             video_path: 视频文件路径
@@ -1434,6 +1481,7 @@ class VideoProcessor:
             sample_rate=44100,
             channels=2,
             codec='pcm_s16le',
+            reuse=True,
         )
     
     def _run_split(self) -> bool:
@@ -1560,7 +1608,8 @@ class VideoProcessor:
             # 保存最终输出
             asr_data.save(str(final_srt))
             original_json = self.output_dir / "original.json"
-            self.asr.save_results_as_json(asr_data, original_json)
+            # 静态方法：断句只写文件，不需要为此加载识别模型或占用显卡
+            WhisperASR.save_results_as_json(asr_data, original_json)
             metadata.save(self.output_dir)
             
             # 记录 split 阶段使用的模型配置
@@ -1993,7 +2042,7 @@ class VideoProcessor:
         if not has_speakers:
             # 无说话人信息，使用原有逻辑
             full_text = "".join(seg.text for seg in asr_data.segments)
-            split_texts = split_by_llm(full_text, **llm_kwargs)
+            split_texts = split_by_llm(full_text, segments=[seg.text for seg in asr_data.segments], **llm_kwargs)
             return self._realign_timestamps(asr_data, split_texts)
         
         # 有说话人信息，按说话人分组处理
@@ -2005,7 +2054,7 @@ class VideoProcessor:
             speaker_text = "".join(seg.text for seg in segments)
             
             # 对该说话人独立断句
-            split_texts = split_by_llm(speaker_text, **llm_kwargs)
+            split_texts = split_by_llm(speaker_text, segments=[seg.text for seg in segments], **llm_kwargs)
             
             # 为该说话人的片段重新分配时间戳
             speaker_asr = ASRData(segments)
@@ -2046,12 +2095,12 @@ class VideoProcessor:
             import shutil
             final_video = self.output_dir / f"final.{self.config.embedder.output_container}"
             if self.force or not final_video.exists():
-                partial_video = final_video.with_name(final_video.name + ".part")
                 try:
-                    shutil.copy2(video_file, partial_video)
-                    os.replace(partial_video, final_video)
+                    with self.storage.writing(
+                        final_video, video_file.stat().st_size, self.progress_callback
+                    ) as staged_video:
+                        shutil.copy2(video_file, staged_video)
                 except Exception as exc:
-                    partial_video.unlink(missing_ok=True)
                     raise EmbedError(f"无人声视频复制失败: {exc}") from exc
                 self.progress_callback(f"已复制原视频为 {final_video.name}")
             return True
@@ -2099,89 +2148,99 @@ class VideoProcessor:
         container = self.config.embedder.output_container
         self.progress_callback(f"嵌入模式: {embed_mode} (容器: {container})")
         final_video = self.output_dir / f"final.{container}"
-        staged_video = final_video.with_name(
-            f".{final_video.stem}.embed.part{final_video.suffix}"
-        )
-        staged_video.unlink(missing_ok=True)
-
-        def publish_embedded_video() -> None:
-            if not staged_video.exists() or staged_video.stat().st_size <= 0:
-                raise EmbedError("嵌字幕输出文件为空或不存在，拒绝发布")
-            os.replace(staged_video, final_video)
-
         try:
-            # 软字幕嵌入
-            if embed_mode == "soft":
-                self.progress_callback("使用软字幕 (快速，保持原画质)")
-                success = self.ffmpeg.embed_subtitle_soft(
-                    video_path=video_file,
-                    subtitle_path=subtitle_file,
-                    output_path=staged_video,
-                    subtitle_language='chi',
-                    subtitle_title='中文'
-                )
-                if success:
-                    publish_embedded_video()
-                    self.progress_callback(f"软字幕嵌入完成: {final_video}")
-                    return True
-                raise EmbedError("软字幕嵌入失败或输出文件为空")
-
-            # 硬字幕嵌入（统一使用 FFmpegWrapper）
-            codec_display = "H.265 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec in ['libx265', 'hevc'] else \
-                           "AV1 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec == 'av1' else \
-                           "H.264 GPU" if self.config.embedder.use_gpu else \
-                           self.config.embedder.video_codec
-            self.progress_callback(f"使用硬字幕 (编码器: {codec_display})")
-
-            subtitle_style = None
-            style_dir = None
-            if subtitle_file.suffix.lower() == '.ass':
-                subtitle_style = self.config.embedder.subtitle_style
-                style_dir = self.config.storage.subtitle_style_dir
-
-            gpu_device = "auto"
-            if hasattr(self, 'gpu_id') and self.gpu_id is not None:
-                gpu_device = f"cuda:{self.gpu_id}"
-
-            def embed_progress_callback(progress_str, message):
-                """嵌入进度回调，集成到进度追踪器"""
+            with self.storage.writing(
+                final_video, video_file.stat().st_size, self.progress_callback
+            ) as staged_video:
                 try:
-                    percent_str = progress_str.split('%')[0].strip()
-                    percent = float(percent_str)
-                    if self._progress_tracker:
-                        self._progress_tracker.report_embed_progress(percent)
-                except (ValueError, IndexError):
-                    pass
-                self._progress_with_tracker(f"{message}: {progress_str}", component_name="ffmpeg_wrapper")
-
-            # Independent NVENC chunks reset encoder state and are not pixel-identical.
-            success = self.ffmpeg.embed_subtitle_hard(
-                video_path=video_file,
-                subtitle_path=subtitle_file,
-                output_path=staged_video,
-                video_codec=self.config.embedder.video_codec,
-                audio_codec=self.config.embedder.audio_codec,
-                crf=self.config.embedder.crf,
-                preset=self.config.embedder.preset,
-                gpu_device=gpu_device,
-                progress_callback=embed_progress_callback,
-                fonts_dir=self.config.storage.fonts_dir,
-                subtitle_style=subtitle_style,
-                style_dir=style_dir,
-                max_nvenc_sessions=self.config.embedder.max_nvenc_sessions_per_gpu
-            )
-
-            if success:
-                publish_embedded_video()
-                self.progress_callback(f"硬字幕嵌入完成: {final_video}")
-                return True
-            raise EmbedError("硬字幕嵌入失败")
-
+                    self._embed_subtitle(video_file, subtitle_file, staged_video, embed_mode)
+                finally:
+                    self._keep_embed_log(staged_video.parent)
+            self.progress_callback(f"字幕嵌入完成: {final_video.name}")
+            return True
         except Exception as e:
-            staged_video.unlink(missing_ok=True)
             error_msg = f"字幕嵌入失败: {e}"
             self.progress_callback(error_msg)
             raise EmbedError(error_msg, original_error=e)
+
+    def _keep_embed_log(self, work_dir: Path) -> None:
+        """在本机工作目录里压制时，把 ffmpeg 日志放回视频目录，方便在网页上查看。"""
+        log = work_dir / "ffmpeg_embed.log"
+        if work_dir == self.output_dir or not log.exists():
+            return
+        try:
+            shutil.move(str(log), str(self.output_dir / log.name))
+        except OSError as exc:
+            self.logger.warning(f"压制日志没有保存到视频目录: {exc}")
+
+    def _embed_subtitle(self, video_file: Path, subtitle_file: Path,
+                        output_path: Path, embed_mode: str) -> None:
+        """把字幕加进视频并写到 output_path，失败时抛异常。"""
+        # 软字幕嵌入
+        if embed_mode == "soft":
+            self.progress_callback("使用软字幕 (快速，保持原画质)")
+            success = self.ffmpeg.embed_subtitle_soft(
+                video_path=video_file,
+                subtitle_path=subtitle_file,
+                output_path=output_path,
+                subtitle_language='chi',
+                subtitle_title='中文'
+            )
+            if not success:
+                raise EmbedError("软字幕嵌入失败或输出文件为空")
+            return
+
+        # 硬字幕嵌入（统一使用 FFmpegWrapper）
+        codec_display = "H.265 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec in ['libx265', 'hevc'] else \
+                       "AV1 GPU" if self.config.embedder.use_gpu and self.config.embedder.video_codec == 'av1' else \
+                       "H.264 GPU" if self.config.embedder.use_gpu else \
+                       self.config.embedder.video_codec
+        allow_cpu = self.config.gpu.allow_cpu_fallback
+        self.progress_callback("正在把字幕压进画面" if allow_cpu else f"使用硬字幕 (编码器: {codec_display})")
+
+        subtitle_style = None
+        style_dir = None
+        if subtitle_file.suffix.lower() == '.ass':
+            subtitle_style = self.config.embedder.subtitle_style
+            style_dir = self.config.storage.subtitle_style_dir
+
+        gpu_device = "auto"
+        if hasattr(self, 'gpu_id') and self.gpu_id is not None:
+            gpu_device = f"cuda:{self.gpu_id}"
+        elif allow_cpu and not self.config.embedder.use_gpu:
+            gpu_device = "cpu"
+
+        def embed_progress_callback(progress_str, message):
+            """嵌入进度回调，集成到进度追踪器"""
+            try:
+                percent_str = progress_str.split('%')[0].strip()
+                percent = float(percent_str)
+                if self._progress_tracker:
+                    self._progress_tracker.report_embed_progress(percent)
+            except (ValueError, IndexError):
+                pass
+            self._progress_with_tracker(f"{message}: {progress_str}", component_name="ffmpeg_wrapper")
+
+        # Independent NVENC chunks reset encoder state and are not pixel-identical.
+        success = self.ffmpeg.embed_subtitle_hard(
+            video_path=video_file,
+            subtitle_path=subtitle_file,
+            output_path=output_path,
+            video_codec=self.config.embedder.video_codec,
+            audio_codec=self.config.embedder.audio_codec,
+            crf=self.config.embedder.crf,
+            preset=self.config.embedder.preset,
+            gpu_device=gpu_device,
+            progress_callback=embed_progress_callback,
+            fonts_dir=self.config.storage.fonts_dir,
+            subtitle_style=subtitle_style,
+            style_dir=style_dir,
+            max_nvenc_sessions=self.config.embedder.max_nvenc_sessions_per_gpu,
+            allow_cpu_fallback=allow_cpu,
+        )
+
+        if not success:
+            raise EmbedError("硬字幕嵌入失败")
     
     def _run_upload(self) -> bool:
         """
@@ -2293,10 +2352,11 @@ class VideoProcessor:
         final_stat = final_video.stat()
         upload_ops = dict((self.video.metadata or {}).get("bilibili_ops") or {})
         upload_op = dict(upload_ops.get("upload") or {})
-        same_upload_input = (
-            upload_op.get("final_path") == str(final_video)
-            and upload_op.get("final_size") == final_stat.st_size
-            and upload_op.get("final_mtime_ns") == final_stat.st_mtime_ns
+        same_upload_input = matches_recorded_file(
+            final_video,
+            upload_op.get("final_path"),
+            upload_op.get("final_size"),
+            upload_op.get("final_mtime_ns"),
         )
         if same_upload_input and upload_op.get("state") in {"pending", "ambiguous"}:
             raise UploadError(
@@ -2312,10 +2372,7 @@ class VideoProcessor:
             "source": self.video.source_url,
             "started_at": datetime.now().isoformat(),
         }
-        self.db.update_video(
-            self.video.id,
-            metadata={**(self.video.metadata or {}), "bilibili_ops": upload_ops},
-        )
+        self.db.patch_metadata(self.video.id, {"bilibili_ops": {"upload": upload_ops["upload"]}})
         
         # 获取翻译信息中的标签和分区
         metadata = self.video.metadata or {}
@@ -2440,13 +2497,13 @@ class VideoProcessor:
                     else "failed"
                 )
                 upload_ops["upload"]["last_error"] = result.error or "上传失败"
-                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
+                self.db.patch_metadata(self.video.id, {"bilibili_ops": {"upload": upload_ops["upload"]}})
                 raise UploadError(f"上传失败: {result.error}")
             
             self.progress_callback(f"上传成功! BV号: {result.bvid}")
             
-            # 更新视频元数据（合并到现有 metadata）
-            updated_metadata = dict(metadata)  # 复制现有 metadata
+            # 只写入本次投稿产生的字段
+            updated_metadata = {}
             updated_metadata['bilibili_bvid'] = result.bvid
             updated_metadata['bilibili_aid'] = result.aid or 0
             updated_metadata['bilibili_url'] = f"https://www.bilibili.com/video/{result.bvid}"
@@ -2456,7 +2513,7 @@ class VideoProcessor:
                 "bvid": result.bvid,
                 "aid": result.aid or 0,
             })
-            updated_metadata["bilibili_ops"] = upload_ops
+            updated_metadata["bilibili_ops"] = {"upload": upload_ops["upload"]}
             
             # 确定目标合集ID：per-playlist 配置优先，回退到全局配置
             effective_season_id = None
@@ -2488,21 +2545,21 @@ class VideoProcessor:
                 else:
                     self.progress_callback("⚠ 上传响应中无 AV号，将通过 upload sync 重试")
             
-            self.db.update_video(self.video.id, metadata=updated_metadata)
+            self.db.patch_metadata(self.video.id, updated_metadata)
             
             return True
                 
         except UploadError:
             if 'upload_ops' in locals() and upload_ops.get("upload", {}).get("state") == "pending":
                 upload_ops["upload"]["state"] = "failed"
-                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
+                self.db.patch_metadata(self.video.id, {"bilibili_ops": {"upload": upload_ops["upload"]}})
             _cleanup_temp_cover_file()
             raise  # 直接向上传播
         except Exception as e:
             if 'upload_ops' in locals() and upload_ops.get("upload", {}).get("state") == "pending":
                 upload_ops["upload"]["state"] = "ambiguous"
                 upload_ops["upload"]["last_error"] = str(e)
-                self.db.update_video(self.video.id, metadata={**metadata, "bilibili_ops": upload_ops})
+                self.db.patch_metadata(self.video.id, {"bilibili_ops": {"upload": upload_ops["upload"]}})
             _cleanup_temp_cover_file()
             error_msg = f"上传异常: {e}"
             self.progress_callback(error_msg)
@@ -2657,10 +2714,13 @@ class VideoProcessor:
             if video_file.exists():
                 return video_file
         
-        # 查找任何视频文件（排除 final.*）
-        for ext in video_extensions:
-            for video_file in self.output_dir.glob(f"*{ext}"):
-                if not video_file.name.startswith("final."):
+        # 旧目录里的原片以视频编号命名。只认这两种固定名称：
+        # 目录里还可能有遮罩后的成品、半成品，误选会给画面叠上第二层字幕。
+        # 2026 年 4 月以前用网址添加的视频，编号是哈希值，文件名是 YouTube 编号。
+        for name in filter(None, (self.video_id, (self.video.metadata or {}).get("video_id"))):
+            for ext in video_extensions:
+                video_file = self.output_dir / f"{name}{ext}"
+                if video_file.exists():
                     return video_file
         
         return None
@@ -2745,17 +2805,20 @@ def create_video_from_source(
         视频 ID
     """
     source, video_id = resolve_video_identity_from_source(source, source_type)
+    if source_type == SourceType.LOCAL:
+        from ..downloaders.local import local_video_id
+        video_id = local_video_id(Path(source), db)
     
-    # 检查视频是否已存在，清理旧任务记录避免重复
-    existing = db.get_video(video_id)
-    if existing:
-        deleted = db.delete_tasks_for_video(video_id)
-        if deleted > 0:
-            setup_logger("pipeline.executor").info(
-                f"视频 {video_id} 已存在，已清理 {deleted} 条旧任务记录"
-            )
+    # 重复添加表示从头重做：清理旧任务记录。已完成的投稿除外，
+    # 否则重新处理时会把同一个视频再投一遍。
+    upload_done = db.is_step_satisfied(video_id, TaskStep.UPLOAD)
+    deleted = db.delete_tasks_for_video(video_id)
+    if deleted > 0:
+        setup_logger("pipeline.executor").info(
+            f"视频 {video_id} 已存在，已清理 {deleted} 条旧任务记录"
+        )
     
-    # 创建/替换视频记录
+    # 新建记录；已存在时只更新来源和标题，投稿信息等其余内容保留
     video = Video(
         id=video_id,
         source_type=source_type,
@@ -2770,7 +2833,8 @@ def create_video_from_source(
         task = Task(
             video_id=video_id,
             step=step,
-            status=TaskStatus.PENDING
+            status=TaskStatus.COMPLETED if upload_done and step == TaskStep.UPLOAD
+            else TaskStatus.PENDING
         )
         db.add_task(task)
     

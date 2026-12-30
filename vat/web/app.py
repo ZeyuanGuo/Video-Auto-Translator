@@ -3,12 +3,21 @@ VAT Web UI - FastAPI 应用
 
 简单的视频管理界面，用于查看视频列表和任务状态
 """
+import base64
+import hmac
+import ipaddress
 import json
 import logging
+import os
+import re
+import shutil
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from datetime import datetime
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import FastAPI, Request, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
@@ -17,11 +26,13 @@ from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 
 from vat.models import TaskStep, TaskStatus, DEFAULT_STAGE_SEQUENCE
+from vat.storage import StorageFull, StorageOffline
 from vat.web.deps import get_db, get_web_config, set_web_config_path
 from vat.web.jobs import JobStatus
 
 # 导入路由
 from vat.web.routes import videos_router, playlists_router, tasks_router, files_router, prompts_router, bilibili_router, watch_router, database_router, test_center_router
+from vat.web.routes import setup
 from vat.web.routes.tasks import get_job_manager
 
 logger = logging.getLogger(__name__)
@@ -36,7 +47,25 @@ async def app_lifespan(_app: FastAPI):
     except Exception:
         # 清理失败不应阻止 Web UI 启动，后续任务页仍会再次尝试清理。
         logger.exception("Web 启动时清理孤儿任务失败")
+    if setup.easy_mode():
+        setup.on_startup()
+    stopping = threading.Event()
+    threading.Thread(target=_daily_upkeep, args=(stopping,), daemon=True, name="daily-upkeep").start()
     yield
+    stopping.set()
+
+
+def _daily_upkeep(stopping: threading.Event) -> None:
+    """服务运行期间每小时看一次：当天还没有备份就备份数据库，并清理异常退出留在本机的中间文件。"""
+    pause = 60
+    while not stopping.wait(pause):
+        pause = 3600
+        for name, action in (("备份数据库", lambda: get_db().backup_daily()),
+                             ("清理中间文件", lambda: get_db().storage.remove_stale_work_files())):
+            try:
+                action()
+            except Exception as exc:
+                logger.warning("%s没有完成，一小时后再试: %s", name, exc)
 
 
 app = FastAPI(
@@ -52,6 +81,9 @@ async def global_exception_handler(request: Request, exc: Exception):
     import traceback
     tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
     tb_str = "".join(tb)
+    if setup.easy_mode():
+        logger.error("页面出错 %s\n%s", request.url.path, tb_str)
+        return setup.friendly_error(request)
     # API 请求返回 JSON
     if request.url.path.startswith("/api/"):
         return JSONResponse(
@@ -71,6 +103,13 @@ a{{color:#3498db}}</style></head>
     return HTMLResponse(content=html, status_code=500)
 
 
+@app.exception_handler(StorageOffline)
+@app.exception_handler(StorageFull)
+async def storage_exception_handler(_request: Request, exc: Exception):
+    """存储没有连接或空间不足：原因已经是给用户看的中文，直接显示。"""
+    return JSONResponse(status_code=503, content={"error": str(exc), "detail": str(exc)})
+
+
 # CORS 配置（开发环境）
 app.add_middleware(
     CORSMiddleware,
@@ -80,7 +119,72 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def only_this_computer(request: Request, call_next):
+    """家用版只接受本机浏览器打开的页面，别的网站不能借浏览器调用这里的接口。
+
+    监听地址不是本机时（例如 Docker 里开放给局域网），可以用这台机器的 IP 或机器名访问，不能用
+    互联网域名：别的网站可以把自己的域名临时指向 127.0.0.1，让浏览器以为是在访问它自己。设置了访问
+    密码时可以用自己的域名，别的网站拿不到密码。
+    """
+    if setup.easy_mode():
+        headers = request.headers
+        origin, site = headers.get("origin"), headers.get("sec-fetch-site", "none")
+        opens_page = request.method == "GET" and headers.get("sec-fetch-mode") == "navigate"
+        if ((not _is_own_address(headers.get("host") or "") and not get_web_config().web.access_password)
+                or (origin and origin.split("://", 1)[-1] != headers.get("host"))
+                or (site not in ("none", "same-origin") and not opens_page)):
+            return JSONResponse(status_code=403, content={"error": "不接受来自其它网站的请求"})
+        # 直接输入网址时先进入简单的页面。从本站页面点过来、或带着参数时，才是要看“全部功能”。
+        # 不用浏览器的 Sec-Fetch 头判断：用局域网地址打开时没有它。
+        from_here = urlsplit(headers.get("referer") or "").netloc == headers.get("host")
+        if request.url.path == "/" and not request.url.query and not from_here:
+            return RedirectResponse("/quick")
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def require_password(request: Request, call_next):
+    """设置了访问密码时，每个页面和接口都要先输入密码。用户名随便填。"""
+    password = get_web_config().web.access_password
+    if request.url.path != "/api/setup/ping":  # 启动器和 Docker 用它检查程序是否正常
+        if password and not _password_matches(request.headers.get("authorization") or "", password):
+            return HTMLResponse("请输入访问密码。", 401, {"WWW-Authenticate": 'Basic realm="VAT", charset="UTF-8"'})
+        if not password and _open_to_network():
+            return HTMLResponse(
+                "<meta charset=utf-8><title>请先设置访问密码</title><h2>请先设置访问密码</h2>"
+                "<p>这个程序开放给了局域网，但没有设置访问密码，其他人能看到您的视频和翻译服务的密钥，所以暂时不能使用。</p>"
+                "<p>请设置环境变量 VAT_WEB_PASSWORD，再重新启动；或者去掉 VAT_LISTEN，只在这台电脑上使用。</p>", 403)
+    return await call_next(request)
+
+
+def _password_matches(header: str, password: str) -> bool:
+    try:
+        given = base64.b64decode(header.removeprefix("Basic "), validate=True).partition(b":")[2]
+    except ValueError:
+        return False
+    return hmac.compare_digest(given, password.encode("utf-8"))
+
+
+def _open_to_network() -> bool:
+    """在 Docker 里只看得到容器内部的监听地址，对外开放的地址由 compose.yml 通过 VAT_LISTEN 告诉程序。"""
+    return os.environ.get("VAT_LISTEN", "").strip() not in ("", "127.0.0.1", "localhost", "::1")
+
+
+def _is_own_address(host_header: str) -> bool:
+    host = urlsplit(f"//{host_header}").hostname or ""
+    if get_web_config().web.host in ("127.0.0.1", "localhost"):
+        return host in ("127.0.0.1", "localhost")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home.arpa"))
+
+
 # 注册 API 路由
+app.include_router(setup.router)
 app.include_router(videos_router)
 app.include_router(playlists_router)
 app.include_router(tasks_router)
@@ -127,10 +231,10 @@ templates.env.filters["format_datetime"] = format_datetime
 # ==================== 本地封面服务 ====================
 
 @app.get("/api/thumbnail/{video_id}")
-async def serve_thumbnail(video_id: str):
+def serve_thumbnail(video_id: str):
     """返回视频封面：优先本地文件，回退到 metadata 中的远程 thumbnail URL（302 重定向）"""
-    config = get_web_config()
-    base_dir = Path(config.storage.output_dir) / video_id
+    db = get_db()
+    base_dir = db.storage.video_dir(video_id)
     # 按优先级查找本地封面
     for name in ["thumbnail", "cover"]:
         for ext in ["jpg", "jpeg", "png", "webp"]:
@@ -141,7 +245,6 @@ async def serve_thumbnail(video_id: str):
     
     # 本地文件不存在时，回退到 metadata 中的远程 thumbnail URL
     # （sync 阶段会将 YouTube 缩略图 URL 存入 metadata.thumbnail）
-    db = get_db()
     video = db.get_video(video_id)
     if video and video.metadata:
         thumbnail_url = video.metadata.get('thumbnail', '')
@@ -154,14 +257,15 @@ async def serve_thumbnail(video_id: str):
 # ==================== 文件上传 ====================
 
 @app.post("/api/videos/upload-file")
-async def upload_video_file(file: UploadFile = File(...)):
+def upload_video_file(file: UploadFile = File(...)):
     """上传视频文件到服务器数据目录
     
     上传后保存到 {output_dir}/_uploads/{timestamp}_{filename}，
     返回服务器路径供前端创建 LOCAL 类型视频记录。
     """
-    config = get_web_config()
-    upload_dir = Path(config.storage.output_dir) / "_uploads"
+    db = get_db()
+    db.require_storage()
+    upload_dir = db.storage.uploads_dir
     upload_dir.mkdir(parents=True, exist_ok=True)
     
     # 验证文件扩展名
@@ -174,18 +278,22 @@ async def upload_video_file(file: UploadFile = File(...)):
         )
     
     # 带时间戳避免同名冲突
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_name = f"{timestamp}_{file.filename}"
-    target_path = upload_dir / safe_name
+    timestamp = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
+    # 浏览器可能带上路径或 Windows 不允许的字符，只保留可用的文件名
+    original_name = _short_name(re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(file.filename).name))
+    target_path = upload_dir / f"{timestamp}_{original_name}"
     
-    # 流式写入（避免内存爆炸）
-    with open(target_path, "wb") as f:
-        while chunk := await file.read(65536):  # 64KB chunks
-            f.write(chunk)
-    
-    file_size = target_path.stat().st_size
+    # 流式写入（避免内存爆炸），写完整后才出现在目录里
+    partial_path = target_path.with_name(f".{target_path.name}.part")
+    try:
+        with open(partial_path, "wb") as f:
+            shutil.copyfileobj(file.file, f, 1024 * 1024)
+        file_size = partial_path.stat().st_size
+        if file_size:
+            os.replace(partial_path, target_path)
+    finally:
+        partial_path.unlink(missing_ok=True)
     if file_size == 0:
-        target_path.unlink()
         return JSONResponse({"error": "上传的文件为空"}, status_code=400)
     
     return {
@@ -194,6 +302,12 @@ async def upload_video_file(file: UploadFile = File(...)):
         "filename": file.filename,
         "size": file_size,
     }
+
+
+def _short_name(name: str, limit: int = 150) -> str:
+    """文件名过长时截短主名、保留扩展名；系统按字节限制长度，一个汉字占三个字节。"""
+    stem, suffix = os.path.splitext(name)
+    return stem.encode("utf-8")[:limit].decode("utf-8", "ignore") + suffix
 
 
 @app.api_route("/favicon.ico", methods=["GET", "HEAD"])
@@ -533,15 +647,13 @@ async def playlist_detail_page(
         with db.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
-                SELECT video_id, 
-                       SUM(CASE WHEN status IN ('completed', 'skipped') THEN 1 ELSE 0 END) as done
-                FROM (
+                SELECT video_id FROM (
                     SELECT video_id, step, status,
                            ROW_NUMBER() OVER (PARTITION BY video_id, step ORDER BY id DESC) as rn
                     FROM tasks
-                ) WHERE rn = 1
+                ) AS latest WHERE rn = 1
                 GROUP BY video_id
-                HAVING done >= {total_steps}
+                HAVING SUM(CASE WHEN status IN ('completed', 'skipped') THEN 1 ELSE 0 END) >= {total_steps}
             """)
             completed_video_ids = {row['video_id'] for row in cursor.fetchall()}
     

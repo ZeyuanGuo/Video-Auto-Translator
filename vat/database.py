@@ -1,5 +1,5 @@
 """
-SQLite数据库操作层
+数据库操作层（连接由 db_engine 提供，SQLite 与 PostgreSQL 共用同一套语句）
 
 子阶段独立化设计：
 - 每个细粒度阶段（WHISPER, SPLIT, OPTIMIZE, TRANSLATE 等）都有独立的任务记录
@@ -12,7 +12,6 @@ SQLite数据库操作层
 - Database 构造时必须传入 output_base_dir，_row_to_video 透明解析
 - video_id 是视频的唯一标识（PRIMARY KEY），同时决定输出目录名，必须非空
 """
-import sqlite3
 import json
 import time
 import threading
@@ -27,6 +26,9 @@ from .models import (
     DEFAULT_STAGE_SEQUENCE, STAGE_DEPENDENCIES,
     SATISFIED_TASK_STATUS_VALUES, is_task_status_satisfied,
 )
+from . import db_engine
+from .storage import Storage
+from .utils import process
 from .utils.logger import setup_logger
 
 logger = setup_logger("database")
@@ -36,8 +38,8 @@ DB_VERSION = 9
 
 # SQLite 并发配置
 # 高并发场景（20+ 线程 + WebUI 进程）需要足够长的超时
-_DB_BUSY_TIMEOUT_MS = 120_000   # busy_timeout（毫秒），SQLite 内部等待锁释放
-_DB_CONNECT_TIMEOUT_S = 120     # sqlite3.connect() 的 timeout 参数（秒）
+_BACKUP_DIR, _BACKUP_COUNT = "_database_backups", 7
+_DB_CONNECT_TIMEOUT_S = 120     # 等待其他写入者释放锁的时间（秒）
 _DB_RETRY_ATTEMPTS = 5          # 应用层重试次数（busy_timeout 超时后的最后防线）
 _DB_RETRY_BASE_DELAY = 1.0      # 重试基础延迟（秒），指数退避
 
@@ -47,15 +49,8 @@ _init_lock = threading.Lock()
 
 
 def _process_identity(pid: int) -> str:
-    """Return Linux process start marker, avoiding PID-reuse ownership bugs."""
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text()
-        _, after_comm = raw.rsplit(")", 1)
-        fields = after_comm.split()
-        # after_comm starts at field 3 (state); field 22 is index 19 here.
-        return fields[19]
-    except (OSError, ValueError, IndexError):
-        return ""
+    """进程启动标记，避免把被系统重复使用的进程号当成原来的进程。"""
+    return process.identity(pid)
 
 
 class Database:
@@ -71,9 +66,13 @@ class Database:
                 output_base_dir / video_id 计算得出。
                 必须传入，否则 Video.output_dir 将为 None。
         """
-        self.db_path = Path(db_path).expanduser()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if db_engine.is_server(db_path):
+            self.db_path = str(db_path)
+        else:
+            self.db_path = Path(db_path).expanduser()
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.output_base_dir = output_base_dir
+        self.storage = Storage.at(output_base_dir) if output_base_dir else None
         # 同一进程中多个 Database 实例指向同一路径时，只做一次 DDL 初始化
         # 避免 20 个线程同时跑 _init_database 竞争写锁
         db_key = str(self.db_path)
@@ -82,20 +81,15 @@ class Database:
                 if db_key not in _initialized_databases:
                     self._init_database()
                     _initialized_databases.add(db_key)
+        db_engine.ensure_heartbeat(self.db_path)
     
     @contextmanager
     def get_connection(self):
         """获取数据库连接的上下文管理器
         
         WAL 模式在 _init_database 中设置（持久化，无需每次连接设置）。
-        busy_timeout 需每次连接设置（连接级属性）。
         """
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=_DB_CONNECT_TIMEOUT_S,  # Python 层面的锁等待超时
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={_DB_BUSY_TIMEOUT_MS}")
+        conn = db_engine.connect(self.db_path, timeout=_DB_CONNECT_TIMEOUT_S)
         try:
             yield conn
             conn.commit()
@@ -105,6 +99,30 @@ class Database:
         finally:
             conn.close()
     
+    def backup_daily(self) -> Optional[Path]:
+        """每天在存储里留一份数据库副本，保留最近 7 份。返回新副本的位置，不需要备份时返回 None。
+
+        PostgreSQL 用它自带的 pg_dump 备份，这里只处理 SQLite。
+        """
+        if db_engine.is_server(self.db_path) or self.storage is None or self.storage.state() != "ready":
+            return None
+        folder = self.storage.root / _BACKUP_DIR
+        target = folder / f"database-{datetime.now():%Y%m%d}.db"
+        if target.exists():
+            return None
+        with self.storage.writing(target, size_hint=self.db_path.stat().st_size) as staged:
+            db_engine.copy_database(self.db_path, staged)
+        for old in sorted(folder.glob("database-*.db"))[:-_BACKUP_COUNT]:
+            old.unlink()
+        logger.info(f"数据库已备份: {target.name}")
+        return target
+
+    def _owner_marker(self, pid: int) -> str:
+        """写入任务记录的进程标识；几台机器共用数据库时带上机器标识。"""
+        if db_engine.is_server(self.db_path):
+            return db_engine.owner_marker(self.db_path, pid)
+        return _process_identity(pid)
+
     def _retry_on_locked(self, func, *args, **kwargs):
         """对数据库写操作进行重试，处理高并发下的 database is locked
         
@@ -115,7 +133,7 @@ class Database:
         for attempt in range(_DB_RETRY_ATTEMPTS):
             try:
                 return func(*args, **kwargs)
-            except sqlite3.OperationalError as e:
+            except db_engine.OperationalError as e:
                 if "locked" not in str(e).lower():
                     raise
                 last_err = e
@@ -125,7 +143,7 @@ class Database:
                     f"{delay:.1f}s 后重试: {e}"
                 )
                 time.sleep(delay)
-        raise sqlite3.OperationalError(
+        raise type(last_err)(
             f"数据库锁冲突，{_DB_RETRY_ATTEMPTS}次重试后仍失败"
         ) from last_err
     
@@ -134,8 +152,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             
-            # WAL 模式：持久化设置，提升并发读写性能（读不阻塞写，写不阻塞读）
-            conn.execute("PRAGMA journal_mode=WAL")
+            db_engine.prepare_database(conn)
             
             # 创建版本表
             cursor.execute("""
@@ -213,9 +230,9 @@ class Database:
             # Web/Watch status never depends on which worker wrote the row.
             cursor.execute(
                 """UPDATE tasks
-                   SET completed_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+                   SET completed_at = COALESCE(started_at, ?)
                    WHERE status IN ('completed', 'failed', 'skipped')
-                     AND completed_at IS NULL"""
+                     AND completed_at IS NULL""", (datetime.now(),)
             )
             
             # 创建索引（迁移后执行，确保所有列都存在）
@@ -226,7 +243,7 @@ class Database:
             # playlist_id 索引只在列存在时创建
             try:
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_playlist_id ON videos(playlist_id)")
-            except sqlite3.OperationalError:
+            except db_engine.OperationalError:
                 pass  # 列不存在时跳过
     
     def _migrate_database(self, conn, from_version: int, to_version: int):
@@ -240,12 +257,12 @@ class Database:
             # 添加 videos 表的 playlist 字段（如果不存在）
             try:
                 cursor.execute("ALTER TABLE videos ADD COLUMN playlist_id TEXT")
-            except sqlite3.OperationalError:
+            except db_engine.OperationalError:
                 pass  # 字段已存在
             
             try:
                 cursor.execute("ALTER TABLE videos ADD COLUMN playlist_index INTEGER")
-            except sqlite3.OperationalError:
+            except db_engine.OperationalError:
                 pass
             
             # 迁移旧的 ASR/TRANSLATE 任务到新的细粒度阶段
@@ -256,13 +273,13 @@ class Database:
                 video_id, status, error_message, started_at, completed_at = row['video_id'], row['status'], row['error_message'], row['started_at'], row['completed_at']
                 # 插入 WHISPER 记录
                 cursor.execute("""
-                    INSERT OR IGNORE INTO tasks (video_id, step, status, error_message, started_at, completed_at)
-                    VALUES (?, 'whisper', ?, ?, ?, ?)
+                    INSERT INTO tasks (video_id, step, status, error_message, started_at, completed_at)
+                    VALUES (?, 'whisper', ?, ?, ?, ?) ON CONFLICT DO NOTHING
                 """, (video_id, status, error_message, started_at, completed_at))
                 # 插入 SPLIT 记录
                 cursor.execute("""
-                    INSERT OR IGNORE INTO tasks (video_id, step, status, error_message, started_at, completed_at)
-                    VALUES (?, 'split', ?, ?, ?, ?)
+                    INSERT INTO tasks (video_id, step, status, error_message, started_at, completed_at)
+                    VALUES (?, 'split', ?, ?, ?, ?) ON CONFLICT DO NOTHING
                 """, (video_id, status, error_message, started_at, completed_at))
             
             # TRANSLATE -> OPTIMIZE + TRANSLATE
@@ -272,8 +289,8 @@ class Database:
                 video_id, status, error_message, started_at, completed_at = row['video_id'], row['status'], row['error_message'], row['started_at'], row['completed_at']
                 # 插入 OPTIMIZE 记录
                 cursor.execute("""
-                    INSERT OR IGNORE INTO tasks (video_id, step, status, error_message, started_at, completed_at)
-                    VALUES (?, 'optimize', ?, ?, ?, ?)
+                    INSERT INTO tasks (video_id, step, status, error_message, started_at, completed_at)
+                    VALUES (?, 'optimize', ?, ?, ?, ?) ON CONFLICT DO NOTHING
                 """, (video_id, status, error_message, started_at, completed_at))
                 # 更新原 translate 记录保持不变（已经是 translate）
             
@@ -302,10 +319,12 @@ class Database:
             
             # 迁移现有数据：从 videos.playlist_id 迁移到 playlist_videos
             cursor.execute("""
-                INSERT OR IGNORE INTO playlist_videos (playlist_id, video_id, playlist_index, upload_order_index)
-                SELECT playlist_id, id, playlist_index, json_extract(metadata, '$.upload_order_index')
+                INSERT INTO playlist_videos (playlist_id, video_id, playlist_index, upload_order_index)
+                SELECT playlist_id, id, playlist_index,
+                       CAST(json_extract(metadata, '$.upload_order_index') AS INTEGER)
                 FROM videos
                 WHERE playlist_id IS NOT NULL
+                ON CONFLICT DO NOTHING
             """)
             
             # 创建索引
@@ -319,7 +338,7 @@ class Database:
             logger.info("执行数据库迁移 v3 -> v4: 添加 processing_notes 字段")
             try:
                 cursor.execute("ALTER TABLE videos ADD COLUMN processing_notes TEXT DEFAULT '[]'")
-            except sqlite3.OperationalError:
+            except db_engine.OperationalError:
                 pass  # 字段已存在
             logger.info("数据库迁移 v3 -> v4 完成")
         
@@ -462,7 +481,7 @@ class Database:
             ):
                 try:
                     cursor.execute(f"ALTER TABLE tasks ADD COLUMN {column} {definition}")
-                except sqlite3.OperationalError as exc:
+                except db_engine.OperationalError as exc:
                     if "duplicate column" not in str(exc).lower():
                         raise
             logger.info("数据库迁移 v7 -> v8 完成")
@@ -471,14 +490,16 @@ class Database:
             logger.info("执行数据库迁移 v8 -> v9: 补齐终态任务结束时间")
             cursor.execute(
                 """UPDATE tasks
-                   SET completed_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+                   SET completed_at = COALESCE(started_at, ?)
                    WHERE status IN ('completed', 'failed', 'skipped')
-                     AND completed_at IS NULL"""
+                     AND completed_at IS NULL""", (datetime.now(),)
             )
             logger.info("数据库迁移 v8 -> v9 完成")
     
     def add_video(self, video: Video) -> None:
-        """添加视频记录
+        """添加视频记录；视频已存在时只更新来源和标题。
+
+        已存在的视频保留投稿信息、处理备注、创建时间等全部内容，重复添加不会丢数据。
         
         output_dir 不写入数据库（存 NULL），运行时由 output_base_dir / id 计算。
         video.id 必须非空且在 videos 表中唯一（PRIMARY KEY 约束）。
@@ -491,9 +512,14 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT OR REPLACE INTO videos 
+                INSERT INTO videos
                 (id, source_type, source_url, title, output_dir, metadata, created_at, updated_at, playlist_id, playlist_index, processing_notes)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    source_url = excluded.source_url,
+                    title = COALESCE(NULLIF(excluded.title, ''), videos.title),
+                    updated_at = excluded.updated_at
             """, (
                 video.id,
                 video.source_type.value,
@@ -519,16 +545,25 @@ class Database:
                 return self._row_to_video(row)
             return None
     
-    def _row_to_video(self, row: sqlite3.Row) -> Video:
+    def require_storage(self, wait: bool = False) -> None:
+        """确认视频存储可用；以前处理过视频而存储里什么都没有时抛 StorageOffline。wait 表示先等它恢复。"""
+        if self.storage is None:
+            return
+        with self.get_connection() as conn:
+            any_done = conn.execute(
+                "SELECT 1 FROM tasks WHERE step = 'download' AND status = 'completed' LIMIT 1").fetchone() is not None
+        (self.storage.wait_online if wait else self.storage.require_online)(expect_files=any_done)
+
+    def _row_to_video(self, row) -> Video:
         """将数据库行转换为 Video 对象
         
         output_dir 不再从数据库读取，而是由 output_base_dir / video_id 计算。
         这确保路径始终与当前 config 一致，不受历史绝对路径影响。
         """
         video_id = row['id']
-        # 运行时计算 output_dir：config.storage.output_dir / video_id
-        if self.output_base_dir:
-            resolved_output_dir = str(Path(self.output_base_dir) / video_id)
+        # 运行时计算 output_dir，由存储层决定文件实际在哪
+        if self.storage is not None:
+            resolved_output_dir = str(self.storage.video_dir(video_id))
         else:
             # output_base_dir 未设置时的降级（不应发生于正常流程）
             resolved_output_dir = row['output_dir']
@@ -540,7 +575,7 @@ class Database:
         return Video(
             id=video_id,
             source_type=SourceType(row['source_type']),
-            source_url=row['source_url'],
+            source_url=self.storage.here(row['source_url']) if self.storage else row['source_url'],
             title=row['title'],
             output_dir=resolved_output_dir,
             metadata=json.loads(row['metadata']) if row['metadata'] else {},
@@ -551,8 +586,40 @@ class Database:
             playlist_index=row['playlist_index'] if 'playlist_index' in row.keys() else None
         )
     
+    def patch_metadata(self, video_id: str, changes: Dict[str, Any]) -> None:
+        """只修改 metadata 中给出的字段，其余保持数据库里的最新内容。
+
+        投稿信息（bilibili_ 开头的字段）只能用这个方法修改。
+        bilibili_ops 按操作名合并，不同操作的记录互不覆盖。
+        """
+        def _do_patch():
+            with self.get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT metadata FROM videos WHERE id = ?", (video_id,)).fetchone()
+                if row is None:
+                    return
+                metadata = json.loads(row['metadata']) if row['metadata'] else {}
+                merged = {**metadata, **changes}
+                if 'bilibili_ops' in changes:
+                    merged['bilibili_ops'] = {
+                        **(metadata.get('bilibili_ops') or {}), **(changes['bilibili_ops'] or {})
+                    }
+                conn.execute("UPDATE videos SET metadata = ?, updated_at = ? WHERE id = ?",
+                             (json.dumps(merged, ensure_ascii=False), datetime.now(), video_id))
+        self._retry_on_locked(_do_patch)
+
+    @staticmethod
+    def _keep_publication(conn, video_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """整份写回 metadata 时，数据库里已有的投稿信息以数据库为准。
+
+        调用方手里的 metadata 可能是几小时前读出的，期间视频也许已由另一个进程投稿。
+        """
+        row = conn.execute("SELECT metadata FROM videos WHERE id = ?", (video_id,)).fetchone()
+        stored = json.loads(row['metadata']) if row and row['metadata'] else {}
+        return {**metadata, **{k: v for k, v in stored.items() if k.startswith('bilibili_') or k == 'uploaded_at'}}
+
     def update_video(self, video_id: str, **kwargs) -> None:
-        """更新视频记录"""
+        """更新视频记录。投稿信息（metadata 中 bilibili_ 开头的已有字段）用 patch_metadata 修改。"""
         # output_dir 不再通过 update_video 更新（运行时由 config 计算）
         allowed_fields = {'title', 'metadata', 'processing_notes', 'playlist_id', 'playlist_index'}
         updates = {k: v for k, v in kwargs.items() if k in allowed_fields}
@@ -562,19 +629,19 @@ class Database:
         
         updates['updated_at'] = datetime.now()
         
-        # 处理 JSON 字段
-        if 'metadata' in updates:
-            updates['metadata'] = json.dumps(updates['metadata'], ensure_ascii=False)
         if 'processing_notes' in updates:
             updates['processing_notes'] = json.dumps(updates['processing_notes'], ensure_ascii=False)
         
         set_clause = ', '.join(f"{k} = ?" for k in updates.keys())
-        values = list(updates.values()) + [video_id]
         
         def _do_update():
+            values = dict(updates)
             with self.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(f"UPDATE videos SET {set_clause} WHERE id = ?", values)
+                if 'metadata' in values:
+                    conn.execute("BEGIN IMMEDIATE")
+                    values['metadata'] = json.dumps(
+                        self._keep_publication(conn, video_id, values['metadata'] or {}), ensure_ascii=False)
+                conn.execute(f"UPDATE videos SET {set_clause} WHERE id = ?", [*values.values(), video_id])
         self._retry_on_locked(_do_update)
     
     def add_processing_note(self, video_id: str, stage: str, message: str) -> None:
@@ -697,7 +764,7 @@ class Database:
             sort_dir = "ASC" if sort_order == "asc" else "DESC"
             SORT_COLUMN_MAP = {
                 "title": f"v.title {sort_dir}",
-                "duration": f"CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.duration'), 0) AS REAL) {sort_dir}",
+                "duration": f"CAST(COALESCE(NULLIF(JSON_EXTRACT(v.metadata, '$.duration'), ''), '0') AS REAL) {sort_dir}",
                 "progress": None,  # 需要子查询，单独处理
                 "upload_date": f"COALESCE(JSON_EXTRACT(v.metadata, '$.upload_date'), '') {sort_dir}",
                 "created_at": f"v.created_at {sort_dir}",
@@ -740,7 +807,7 @@ class Database:
             # 状态过滤（需要 JOIN tasks 表）
             if status:
                 # unavailable 视频的排除条件（unavailable 只在 status='unavailable' 时显示）
-                unavailable_exclude = "COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), 0) != 1"
+                unavailable_exclude = "CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), '0') AS TEXT) NOT IN ('1', 'true')"
                 # 子查询：计算每个视频的状态
                 status_subquery = f"""
                     v.id IN (
@@ -769,7 +836,7 @@ class Database:
                 """
                 if status == 'unavailable':
                     # 只显示 unavailable 视频
-                    where_clauses.append("JSON_EXTRACT(v.metadata, '$.unavailable') = 1")
+                    where_clauses.append("CAST(JSON_EXTRACT(v.metadata, '$.unavailable') AS TEXT) IN ('1', 'true')")
                 elif status == 'pending':
                     # pending 还包括完全没有 task 记录的视频，排除 unavailable
                     where_clauses.append(f"""
@@ -899,7 +966,7 @@ class Database:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 owner_pid = os.getpid() if task.status == TaskStatus.RUNNING else None
-                owner_marker = _process_identity(owner_pid) if owner_pid else None
+                owner_marker = self._owner_marker(owner_pid) if owner_pid else None
                 now = datetime.now()
                 heartbeat = now if owner_pid else None
                 started_at = task.started_at or (now if owner_pid else None)
@@ -971,12 +1038,12 @@ class Database:
                 conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
                 updates = {'status': status.value}
-                now = datetime.now()
+                now = db_engine.now(conn)
                 if status == TaskStatus.RUNNING:
                     updates.update(
                         started_at=now,
                         owner_pid=os.getpid(),
-                        owner_started_at=_process_identity(os.getpid()),
+                        owner_started_at=self._owner_marker(os.getpid()),
                         heartbeat_at=now,
                         completed_at=None,
                     )
@@ -1021,20 +1088,20 @@ class Database:
         """Refresh the owner heartbeat for a running task."""
         with self.get_connection() as conn:
             pid = os.getpid()
-            marker = _process_identity(pid)
+            marker = self._owner_marker(pid)
             conn.execute(
                 """UPDATE tasks SET heartbeat_at = ?
                    WHERE video_id = ? AND step = ? AND status = 'running'
                      AND owner_pid = ? AND owner_started_at = ?""",
-                (datetime.now(), video_id, step.value, pid, marker),
+                (db_engine.now(conn), video_id, step.value, pid, marker),
             )
 
     def recover_stale_running_tasks(self, stale_after_seconds: int = 300) -> int:
         """Fail running tasks whose recorded owner is dead and heartbeat is stale."""
-        now = datetime.now()
         recovered = 0
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            now = db_engine.now(conn)
             rows = conn.execute(
                 """SELECT id, owner_pid, owner_started_at, heartbeat_at FROM tasks
                    WHERE status = 'running'"""
@@ -1050,8 +1117,11 @@ class Database:
                 except (TypeError, ValueError):
                     age = stale_after_seconds + 1
                 pid = row["owner_pid"]
-                owner_alive = bool(pid and row["owner_started_at"] and
-                                   _process_identity(int(pid)) == str(row["owner_started_at"]))
+                marker = str(row["owner_started_at"])
+                if db_engine.owned_elsewhere(marker):
+                    owner_alive = db_engine.remote_owner_alive(self.db_path, marker, int(pid))
+                else:
+                    owner_alive = self._owner_marker(int(pid)) == marker and process.is_alive(int(pid))
                 if owner_alive or age < stale_after_seconds:
                     continue
                 conn.execute(
@@ -1095,7 +1165,7 @@ class Database:
                            ROW_NUMBER() OVER (PARTITION BY step ORDER BY id DESC) as rn
                     FROM tasks
                     WHERE video_id = ?
-                ) WHERE rn = 1
+                ) AS latest WHERE rn = 1
             """, (video_id,))
             
             for row in cursor.fetchall():
@@ -1173,7 +1243,7 @@ class Database:
             
             return cursor.rowcount
     
-    def _row_to_task(self, row: sqlite3.Row) -> Task:
+    def _row_to_task(self, row) -> Task:
         """将数据库行转换为 Task 对象"""
         return Task(
             id=row['id'],
@@ -1320,7 +1390,7 @@ class Database:
                          THEN 1 ELSE 0 END) as partial_completed_videos
                 FROM video_stats vs
                 JOIN videos v ON v.id = vs.video_id
-                WHERE COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), 0) != 1
+                WHERE CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), '0') AS TEXT) NOT IN ('1', 'true')
             """)
             row = cursor.fetchone()
             completed_videos = row['completed_videos'] or 0
@@ -1363,10 +1433,16 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT OR REPLACE INTO playlists 
+                INSERT INTO playlists 
                 (id, title, source_url, channel, channel_id, video_count, 
                  last_synced_at, created_at, updated_at, metadata)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title, source_url = excluded.source_url,
+                    channel = excluded.channel, channel_id = excluded.channel_id,
+                    video_count = excluded.video_count, last_synced_at = excluded.last_synced_at,
+                    created_at = excluded.created_at, updated_at = excluded.updated_at,
+                    metadata = excluded.metadata
             """, (
                 playlist.id,
                 playlist.title,
@@ -1473,9 +1549,13 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT OR REPLACE INTO playlist_videos 
+                INSERT INTO playlist_videos 
                 (playlist_id, video_id, playlist_index, upload_order_index, created_at)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(playlist_id, video_id) DO UPDATE SET
+                    playlist_index = excluded.playlist_index,
+                    upload_order_index = excluded.upload_order_index,
+                    created_at = excluded.created_at
             """, (playlist_id, video_id, playlist_index, upload_order_index, datetime.now()))
             # 同时更新 video 表的 playlist_id（向后兼容，保留第一个关联）
             cursor.execute("""
@@ -1668,12 +1748,12 @@ class Database:
                 SELECT 
                     pv.playlist_id,
                     COUNT(*) as total,
-                    SUM(CASE WHEN JSON_EXTRACT(v.metadata, '$.unavailable') = 1 THEN 1 ELSE 0 END) as unavailable,
-                    SUM(CASE WHEN COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), 0) != 1
+                    SUM(CASE WHEN CAST(JSON_EXTRACT(v.metadata, '$.unavailable') AS TEXT) IN ('1', 'true') THEN 1 ELSE 0 END) as unavailable,
+                    SUM(CASE WHEN CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), '0') AS TEXT) NOT IN ('1', 'true')
                                   AND COALESCE(vts.satisfied_steps, 0) >= {total_steps} THEN 1 ELSE 0 END) as completed,
-                    SUM(CASE WHEN COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), 0) != 1
+                    SUM(CASE WHEN CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), '0') AS TEXT) NOT IN ('1', 'true')
                                   AND COALESCE(vts.failed_steps, 0) > 0 THEN 1 ELSE 0 END) as failed,
-                    SUM(CASE WHEN COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), 0) != 1
+                    SUM(CASE WHEN CAST(COALESCE(JSON_EXTRACT(v.metadata, '$.unavailable'), '0') AS TEXT) NOT IN ('1', 'true')
                                   AND COALESCE(vts.satisfied_steps, 0) > 0
                                   AND COALESCE(vts.satisfied_steps, 0) < {total_steps}
                                   AND COALESCE(vts.failed_steps, 0) = 0
@@ -1703,7 +1783,7 @@ class Database:
                 }
             return result
     
-    def _row_to_playlist(self, row: sqlite3.Row) -> Playlist:
+    def _row_to_playlist(self, row) -> Playlist:
         """将数据库行转换为 Playlist 对象"""
         return Playlist(
             id=row['id'],

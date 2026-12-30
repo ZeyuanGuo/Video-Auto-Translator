@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="renderer" content="webkit"><meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+<title>准备 · 视频翻译</title>
+<link rel="stylesheet" href="/static/easy.css">
+</head>
+<body{% if in_container %} data-container{% endif %}>
+<main>
+<header><b>视频翻译</b><nav><a href="/quick">翻译视频</a>{% if not in_container %}<a href="#" id="quit">退出程序</a>{% endif %}</nav></header>
+
+<section class="card">
+    <h1 id="title">正在准备</h1>
+    <p id="intro" class="hint">第一次使用要下载一些文件，全部自动完成，不用您操作。可以先往下填翻译服务。</p>
+    <ul class="steps" id="steps"></ul>
+    <div class="notice" id="environment" role="status" hidden></div>
+    <div class="row">
+        <button id="retry" hidden>重试</button>
+        <a class="button" id="go" href="/quick" hidden>开始翻译视频</a>
+        <button class="plain small" id="repair" hidden>检查并修复</button>
+        <button class="plain small" id="use-processor" hidden>不等了，先用处理器</button>
+    </div>
+</section>
+
+<section class="card" id="translation">
+    <h2>翻译服务</h2>
+    <p id="configured" class="notice good" hidden></p>
+    <div id="form">
+        <p class="hint">把字幕翻译成中文要用到一家翻译服务。注册后会得到一串字符，叫做“密钥”，粘贴到下面就行。</p>
+        <div class="choices" id="providers">
+            {% for item in providers %}
+            <label><input type="radio" name="provider" value="{{ item.key }}" {% if loop.first %}checked{% endif %}>{{ item.name }}<small>{{ item.summary }}</small></label>
+            {% endfor %}
+        </div>
+        {% for item in providers %}
+        <div class="how" data-provider="{{ item.key }}" {% if not loop.first %}hidden{% endif %}>
+            <ol>
+                <li><a class="button small" href="{{ item.key_page }}" target="_blank" rel="noopener">打开获取密钥的网页</a></li>
+                {% for step in item.steps %}<li>{{ step }}</li>{% endfor %}
+            </ol>
+        </div>
+        {% endfor %}
+        <div class="how" data-provider="custom" hidden>
+            <p><label for="address">服务地址</label><input type="text" id="address" placeholder="https://" autocomplete="off"></p>
+        </div>
+        <p id="model-field" hidden><label for="model">模型名称<span id="model-optional">（可以不填）</span></label><input type="text" id="model" autocomplete="off"></p>
+        <p><label for="key">密钥</label><input type="text" id="key" placeholder="粘贴到这里" autocomplete="off" spellcheck="false"></p>
+        <div class="row"><button id="save">检查并保存</button><a href="/quick" id="skip">先不翻译，只生成原文字幕</a></div>
+        <details><summary>我用的是别家的服务</summary><div class="row"><button class="plain small" id="custom">自己填写服务地址</button></div></details>
+    </div>
+    <div class="row"><button class="plain small" id="change" hidden>更换</button></div>
+    <div class="notice" id="translation-result" role="status" hidden></div>
+</section>
+</main>
+<script src="/static/easy.js"></script>
+<script>
+let provider = document.querySelector("[name=provider]:checked").value, configured = null, ready = false;
+let editing = location.hash === "#translation";
+
+function showProvider() {
+    for (const node of document.querySelectorAll(".how")) node.hidden = node.dataset.provider !== provider;
+    askModel(provider === "custom", true);
+}
+function askModel(show, optional) {
+    if (!show) $("model").value = "";
+    $("model-field").hidden = !show;
+    $("model-optional").hidden = !optional;
+}
+$("providers").onchange = event => { provider = event.target.value; showProvider(); };
+$("custom").onclick = () => {
+    provider = "custom";
+    for (const radio of document.querySelectorAll("[name=provider]")) radio.checked = false;
+    showProvider();
+    $("address").focus();
+};
+$("change").onclick = () => { editing = true; showForm(true); };
+
+function showForm(open) {
+    $("form").hidden = !open;
+    $("change").hidden = open;
+}
+
+$("save").onclick = async () => {
+    $("save").disabled = true;
+    notice($("translation-result"), "正在检查这个密钥能不能用，大约十几秒…");
+    try {
+        await api("/api/setup/translation", {provider, key: $("key").value, base_url: $("address").value, model: $("model").value});
+        $("key").value = "";
+        $("change").textContent = "更换";
+        notice($("translation-result"), "");
+        editing = false;
+        await refresh();
+        showForm(false);
+    } catch (error) {
+        const again = error.action && /^(\/start|#)/.test(error.action.url) ? null : error.action;
+        if (error.action && error.action.url === "#model") { askModel(true, false); $("model").focus(); }
+        notice($("translation-result"), error.message, "bad", again);
+    }
+    $("save").disabled = false;
+};
+$("key").onkeydown = event => { if (event.key === "Enter") $("save").click(); };
+
+async function prepare(repair) {
+    try {
+        await api("/api/setup/prepare", {repair});
+        await refresh();
+    } catch (error) {
+        notice($("environment"), error.message, "bad", error.action);
+    }
+}
+$("retry").onclick = () => prepare(false);
+$("repair").onclick = () => prepare(true);
+$("use-processor").onclick = async () => {
+    $("use-processor").disabled = true;
+    try { await api("/api/setup/use-processor", {}); await refresh(); }
+    catch (error) { notice($("environment"), error.message, "bad", error.action); }
+    $("use-processor").disabled = false;
+};
+$("skip").onclick = event => {
+    if (ready) return;
+    event.preventDefault();
+    showForm(false);
+    $("change").textContent = "还是填写密钥";
+    notice($("translation-result"), "好的，先不翻译。等上面准备完成后，点“开始翻译视频”就行。", "good");
+};
+
+function showEnvironment(environment) {
+    const {running, steps, error, summary} = environment;
+    ready = environment.ready;
+    $("title").textContent = ready ? "准备好了" : error ? "准备没有完成" : "正在准备";
+    $("intro").hidden = ready || !!error;
+    $("steps").replaceChildren(...(ready && !steps.length ? [] : steps).map(step => {
+        const item = make("li", {className: step.state}, make("span", {textContent: step.title}));
+        if (step.message) item.append(make("small", {textContent: "　" + step.message}));
+        if (step.state === "working") {
+            const bar = make("div", {className: "bar" + (step.percent === null ? " unknown" : "")}, make("i"));
+            if (step.percent !== null) bar.firstChild.style.width = step.percent + "%";
+            item.append(bar);
+        }
+        return item;
+    }));
+    if (error) notice($("environment"), error, "bad");
+    else notice($("environment"), ready ? summary : "", "good");
+    $("retry").hidden = !error || running;
+    $("go").hidden = !ready;
+    $("repair").hidden = running || !(ready || error);
+    $("use-processor").hidden = !(running && steps.some(step => step.key === "gpu" && step.state === "working"));
+}
+
+async function refresh() {
+    const state = await api("/api/setup/state");
+    showEnvironment(state.environment);
+    if (configured !== state.translation.configured) {
+        configured = state.translation.configured;
+        showForm(!configured || editing);
+    }
+    $("configured").hidden = !configured;
+    $("configured").textContent = configured ? `正在使用：${state.translation.name}（${state.translation.model}）` : "";
+    $("skip").hidden = configured;
+    return state.environment;
+}
+
+async function loop() {
+    try {
+        const environment = await refresh();
+        if (!environment.ready && !environment.running && !environment.error) await prepare(false);
+    } catch (error) {
+        notice($("environment"), error.message, "bad", error.action);
+    }
+    setTimeout(loop, 1000);
+}
+
+(async () => {
+    if (new URLSearchParams(location.search).get("repair")) {
+        history.replaceState(null, "", "/start" + location.hash);
+        await prepare(true);
+    }
+    loop();
+})();
+</script>
+</body>
+</html>

@@ -101,6 +101,7 @@ def test_asr_chunks_multiprocess_fails_fast_on_worker_model_init_error(monkeypat
             return FakeProcess(target, args, name)
 
     whisper_instance = SimpleNamespace(
+        min_free_memory_mb=8000,
         model_name="large-v3",
         compute_type="float32",
         language="ja",
@@ -158,6 +159,7 @@ def test_asr_chunks_multiprocess_fails_fast_on_worker_model_init_error(monkeypat
 
 def test_asr_chunks_multiprocess_preflights_hf_connectivity_when_cache_missing(monkeypatch, tmp_path):
     whisper_instance = SimpleNamespace(
+        min_free_memory_mb=8000,
         model_name="large-v3",
         compute_type="float32",
         language="ja",
@@ -349,56 +351,90 @@ def test_gpu_worker_reports_unhealthy_assignment_as_fatal(monkeypatch):
     assert "不可用" in result["error"]
 
 
-def test_gpu_worker_reloads_after_oom_without_rebinding_initialized_cuda(monkeypatch):
+def test_gpu_worker_gives_up_card_after_oom(monkeypatch):
     chunks = queue.Queue()
     chunks.put((0, "chunk.wav", 0))
     results = queue.Queue()
-    driver_initialized = False
-    loaded_models = []
-    binding_checks = []
-
-    def assert_driver_uninitialized():
-        binding_checks.append(driver_initialized)
-        if driver_initialized:
-            raise RuntimeError("CUDA 驱动已经初始化，不能修改 CUDA_VISIBLE_DEVICES")
 
     class FakeModel:
         def asr_audio(self, path, language):
-            assert path == "chunk.wav"
-            assert language == "ja"
-            if len(loaded_models) == 1:
-                raise RuntimeError("CUDA out of memory")
-            chunks.put(None)
-            return SimpleNamespace(segments=[
-                SimpleNamespace(text="resumed", start_time=0, end_time=1000),
-            ])
+            raise RuntimeError("CUDA out of memory")
 
-    def load_model(gpu_id, kwargs, minimum, logger):
-        nonlocal driver_initialized
-        assert gpu_id == 2
-        assert os.environ["CUDA_VISIBLE_DEVICES"] == "GPU-physical-2"
-        driver_initialized = True
-        model = FakeModel()
-        loaded_models.append(model)
-        return model
-
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-parent")
-    monkeypatch.setattr("vat.utils.gpu.get_gpu_uuid", lambda gpu_id: f"GPU-physical-{gpu_id}")
-    monkeypatch.setattr("vat.utils.gpu._assert_cuda_driver_uninitialized", assert_driver_uninitialized)
-    monkeypatch.setattr(chunked_asr_module, "_load_model_with_memory_check", load_model)
+    monkeypatch.setattr("vat.utils.gpu.set_cuda_visible_devices", lambda gpu_id: None)
+    monkeypatch.setattr(chunked_asr_module, "_load_model_with_memory_check", lambda *args: FakeModel())
     monkeypatch.setattr(chunked_asr_module, "_cleanup_cuda", lambda *args: None)
-    monkeypatch.setattr(chunked_asr_module.time, "sleep", lambda _seconds: None)
 
     chunked_asr_module._gpu_worker_loop(2, chunks, results, {}, "ja", 8000)
 
-    assert binding_checks == [False]
-    assert len(loaded_models) == 2
-    assert results.get_nowait() == {
-        "chunk_idx": 0,
-        "segments": [{"text": "resumed", "start_time": 0, "end_time": 1000}],
-        "error": None,
-    }
+    assert chunks.get_nowait() == (0, "chunk.wav", 1)
+    assert results.get_nowait() == {"released": True, "gpu_id": 2}
     assert results.empty()
+
+    chunks.put((0, "chunk.wav", chunked_asr_module._OOM_MAX_RETRIES))
+    chunked_asr_module._gpu_worker_loop(2, chunks, results, {}, "ja", 8000)
+    assert chunks.empty()
+    assert "OOM" in results.get_nowait()["error"]
+    assert results.get_nowait() == {"released": True, "gpu_id": 2}
+
+
+def test_gpu_worker_gives_up_card_that_stays_full(monkeypatch):
+    results = queue.Queue()
+    waits = []
+    monkeypatch.setattr("vat.utils.gpu.set_cuda_visible_devices", lambda gpu_id: None)
+    monkeypatch.setattr("vat.utils.gpu.check_gpu_free_memory", lambda gpu_id, minimum: False)
+    monkeypatch.setattr(chunked_asr_module.time, "sleep", waits.append)
+
+    chunked_asr_module._gpu_worker_loop(2, queue.Queue(), results, {}, "ja", 8000)
+
+    assert sum(waits) == chunked_asr_module._BUSY_GPU_WAIT_SEC
+    assert results.get_nowait() == {"released": True, "gpu_id": 2}
+
+
+def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatch, tmp_path):
+    started = []
+
+    class FakeProcess:
+        name = "worker"
+
+        def __init__(self, target, args, name):
+            self.args = args
+
+        def start(self):
+            gpu_id, _, results = self.args[:3]
+            started.append(gpu_id)
+            if gpu_id == 1:
+                results.put({"released": True, "gpu_id": 1})
+            else:
+                results.put({"chunk_idx": 0, "error": None,
+                             "segments": [{"text": "続き", "start_time": 0, "end_time": 1000}]})
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(chunked_asr_module.multiprocessing, "get_context",
+                        lambda method: SimpleNamespace(Queue=queue.Queue, Process=FakeProcess))
+    monkeypatch.setattr(chunked_asr_module, "_get_visible_gpu_ids", lambda: [0, 1, 2])
+    # 第一次选卡时 1 号最空；它让出时 2 号最空
+    order = {(0, 1, 2): [1, 2, 0], (0, 1, 2, "again"): [2, 0, 1]}
+    monkeypatch.setattr(chunked_asr_module, "_select_worker_gpu_ids",
+                        lambda ids, minimum: order[tuple(ids) + (("again",) if started else ())])
+    monkeypatch.setattr("vat.asr.model_source.ensure_whisper_model_source_available", lambda *a, **k: None)
+    monkeypatch.setattr(ChunkedASR, "_extract_whisper_init_kwargs", lambda self, whisper: {})
+    audio = tmp_path / "demo.mp3"
+    audio.write_bytes(b"fake")
+    chunked = ChunkedASR(asr_class=object, audio_path=str(audio), chunk_length=600, chunk_overlap=10,
+                         asr_kwargs={"whisper_asr": SimpleNamespace(min_free_memory_mb=8000, language="ja"), "language": "ja"})
+
+    results = chunked._asr_chunks_multiprocess([(b"fake", 0)], None, 3)
+
+    assert started == [1, 2]
+    assert results[0].segments[0].text == "続き"
 
 
 def test_whisper_model_load_maps_physical_index_to_cuda_index(monkeypatch):
@@ -443,7 +479,9 @@ def test_worker_gpu_selection_skips_occupied_cards(monkeypatch):
         "vat.utils.gpu.check_gpu_free_memory",
         lambda gpu_id, _minimum: gpu_id != 1,
     )
-    assert chunked_asr._select_worker_gpu_ids([0, 1, 2], 8000) == [0, 2]
+    cards = [SimpleNamespace(index=index, memory_free_mb=free) for index, free in ((0, 9000), (1, 500), (2, 20000))]
+    monkeypatch.setattr("vat.utils.gpu.get_available_gpus", lambda: cards)
+    assert chunked_asr._select_worker_gpu_ids([0, 1, 2], 8000) == [2, 0]
 
 
 def test_worker_gpu_selection_keeps_all_when_probe_is_unavailable(monkeypatch):
@@ -475,6 +513,7 @@ def test_explicit_cpu_asr_does_not_require_gpu_detection(monkeypatch, tmp_path):
     asr = WhisperASR.__new__(WhisperASR)
     asr.device = 'cpu'
     asr.enable_chunked = False
+    asr.allow_cpu_fallback = False
     monkeypatch.setattr(asr, '_get_audio_duration', lambda _path: 2)
     monkeypatch.setattr('vat.asr.chunked_asr._get_available_gpu_count',
                         lambda: pytest.fail('explicit CPU must not query GPU'))

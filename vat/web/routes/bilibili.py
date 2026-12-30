@@ -772,10 +772,9 @@ async def do_season_sync(playlist_id: str):
         for v in videos:
             vmeta = v.metadata or {}
             if vmeta.get('bilibili_aid') and not vmeta.get('bilibili_target_season_id'):
-                updated = dict(vmeta)
-                updated['bilibili_target_season_id'] = season_id
-                updated['bilibili_season_added'] = False
-                db.update_video(v.id, metadata=updated)
+                db.patch_metadata(v.id, {
+                    'bilibili_target_season_id': season_id, 'bilibili_season_added': False,
+                })
                 patched += 1
         
         if patched > 0:

@@ -135,7 +135,7 @@ def fragmented_source(tmp_path_factory):
             "-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(source),
         ])
     except subprocess.CalledProcessError as exc:
-        if "no capable devices" in (exc.stderr or "").lower():
+        if any(reason in (exc.stderr or "").lower() for reason in ("no capable devices", "libnvidia-encode")):
             pytest.skip("nvidia-smi 有空闲卡，但 FFmpeg 当前无法建立 NVENC 会话")
         raise
     return root, source

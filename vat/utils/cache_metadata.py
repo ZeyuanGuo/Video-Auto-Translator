@@ -32,6 +32,21 @@ class SubstepMetadata:
     output_file: str
 
 
+def _comparable(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """把输入文件指纹换算成与所在目录无关的形式（文件名、大小、微秒级修改时间）。"""
+    fingerprint = (snapshot or {}).get("_input_fingerprint")
+    if not isinstance(fingerprint, dict):
+        return snapshot
+    return {
+        **snapshot,
+        "_input_fingerprint": (
+            str(fingerprint.get("path", "")).replace("\\", "/").rsplit("/", 1)[-1],
+            fingerprint.get("size"),
+            (fingerprint.get("mtime_ns") or 0) // 1000,
+        ),
+    }
+
+
 @dataclass
 class CacheMetadata:
     """缓存元数据"""
@@ -93,7 +108,7 @@ class CacheMetadata:
         
         saved_config = self.substeps[substep_name].config_snapshot
         # 严格比较：任何差异都视为失效
-        return saved_config == current_config
+        return _comparable(saved_config) == _comparable(current_config)
     
     def update_substep(self, substep_name: str, config_snapshot: Dict, output_file: str):
         """

@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List, Union
 from dataclasses import dataclass, field, asdict
 
+from .db_engine import is_server
+from .storage import register as register_storage
+from .utils.user_files import program_resource, user_file
+
 
 logger = logging.getLogger("config")
 
@@ -91,7 +95,7 @@ def _read_custom_prompt_file(prompt_type: str, name: str) -> str:
     Raises:
         FileNotFoundError: 文件不存在
     """
-    prompts_dir = Path(__file__).parent / "llm" / "prompts" / "custom" / prompt_type
+    prompts_dir = user_file("vat/llm/prompts/custom") / prompt_type
     prompt_file = prompts_dir / (name + ".md")
     
     if not prompt_file.exists():
@@ -144,12 +148,15 @@ class StorageConfig:
         # 展开用户目录并转换为绝对路径
         self.work_dir = str(Path(self.work_dir).expanduser().absolute())
         self.output_dir = str(Path(self.output_dir).expanduser().absolute())
-        self.database_path = str(Path(self.database_path).expanduser().absolute())
+        self.database_path = os.path.expandvars(str(self.database_path))
+        if not is_server(self.database_path):
+            self.database_path = str(Path(self.database_path).expanduser().absolute())
         self.models_dir = str(Path(self.models_dir).expanduser().absolute())
-        self.resource_dir = str(Path(self.resource_dir).expanduser().absolute())
-        self.fonts_dir = str(Path(self.fonts_dir).expanduser().absolute())
-        self.subtitle_style_dir = str(Path(self.subtitle_style_dir).expanduser().absolute())
+        self.resource_dir = program_resource(self.resource_dir)
+        self.fonts_dir = program_resource(self.fonts_dir)
+        self.subtitle_style_dir = program_resource(self.subtitle_style_dir)
         self.cache_dir = str(Path(self.cache_dir).expanduser().absolute())
+        register_storage(self.output_dir, self.work_dir)
 
 
 @dataclass
@@ -188,6 +195,7 @@ class VideoInfoTranslateConfig:
     model: str = ""           # 使用的模型（空=使用全局 llm.model）
     api_key: str = ""         # 覆写 API Key（支持 ${VAR_NAME}）
     base_url: str = ""        # 覆写 Base URL
+    enable: bool = True       # 关闭后不把标题和简介发给翻译服务
     
     def __post_init__(self):
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
@@ -203,6 +211,7 @@ class SceneIdentifyConfig:
     model: str = ""           # 使用的模型（空=使用全局 llm.model）
     api_key: str = ""         # 覆写 API Key（支持 ${VAR_NAME}）
     base_url: str = ""        # 覆写 Base URL
+    enable: bool = True       # 关闭后不把标题和简介发给翻译服务
     
     def __post_init__(self):
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
@@ -689,6 +698,8 @@ class WebConfig:
     """Web UI 配置"""
     host: str = "0.0.0.0"    # 监听地址
     port: int = 13579         # 监听端口
+    easy_mode: bool = False   # 家用版：开启“准备”和“快捷翻译”页面，只接受本机浏览器访问
+    access_password: str = ""  # 打开网页需要的密码，留空表示不需要；也可用环境变量 VAT_WEB_PASSWORD 设置
 
 
 @dataclass
@@ -740,12 +751,14 @@ class Config:
         youtube = YouTubeDownloaderConfig(**downloader_data['youtube'])
         vit_data = downloader_data.get('video_info_translate') or {}
         vit_config = VideoInfoTranslateConfig(
+            enable=bool(vit_data.get('enable', True)),
             model=vit_data.get('model', ''),
             api_key=vit_data.get('api_key', ''),
             base_url=vit_data.get('base_url', ''),
         )
         si_data = downloader_data.get('scene_identify') or {}
         si_config = SceneIdentifyConfig(
+            enable=bool(si_data.get('enable', True)),
             model=si_data.get('model', ''),
             api_key=si_data.get('api_key', ''),
             base_url=si_data.get('base_url', ''),
@@ -817,6 +830,7 @@ class Config:
             preset=embedder_data['preset'],
             use_gpu=embedder_data['use_gpu'],
             subtitle_style=embedder_data['subtitle_style'],
+            max_nvenc_sessions_per_gpu=embedder_data.get('max_nvenc_sessions_per_gpu', 5),
         )
         
         # 上传器配置
@@ -913,6 +927,8 @@ class Config:
         web = WebConfig(
             host=web_data.get('host', '0.0.0.0'),
             port=web_data.get('port', 13579),
+            easy_mode=bool(web_data.get('easy_mode', False)),
+            access_password=str(web_data.get('access_password') or os.environ.get('VAT_WEB_PASSWORD', '')),
         )
         
         # Watch 模式配置（可选，有默认值）
@@ -970,13 +986,17 @@ class Config:
         """确保所有必要的目录存在"""
         dirs = [
             self.storage.work_dir,
-            self.storage.output_dir,
-            Path(self.storage.database_path).parent,
             self.storage.models_dir,
             self.storage.cache_dir,
         ]
+        if not is_server(self.storage.database_path):
+            dirs.append(Path(self.storage.database_path).parent)
         for dir_path in dirs:
             Path(dir_path).mkdir(parents=True, exist_ok=True)
+        # 上级目录不存在说明存储可能没有挂载，留给 Storage.require_online() 判断
+        output_dir = Path(self.storage.output_dir)
+        if output_dir.parent.is_dir():
+            output_dir.mkdir(exist_ok=True)
     
     def get_whisper_models_dir(self) -> str:
         """获取 Whisper 模型存储目录的完整路径"""
@@ -1056,12 +1076,16 @@ class Config:
             credentials = self.get_stage_llm_credentials(stage)
         elif stage == "video_info_translate":
             cfg = self.downloader.video_info_translate
+            if not cfg.enable:
+                return False
             credentials = {
                 "api_key": cfg.api_key or self.llm.api_key,
                 "base_url": cfg.base_url or self.llm.base_url,
             }
         elif stage == "scene_identify":
             cfg = self.downloader.scene_identify
+            if not cfg.enable:
+                return False
             credentials = {
                 "api_key": cfg.api_key or self.llm.api_key,
                 "base_url": cfg.base_url or self.llm.base_url,
@@ -1270,10 +1294,12 @@ def build_starter_config() -> Dict[str, Any]:
 
     starter_data["proxy"]["http_proxy"] = ""
     for key in [
-        "downloader", "llm", "split", "translate", "optimize",
+        "downloader", "llm", "uploader", "split", "translate", "optimize",
         "scene_identify", "video_info_translate",
     ]:
         starter_data["proxy"][key] = ""
+    starter_data["proxy"]["candidates"] = {"downloader": []}
+    starter_data["uploader"]["bilibili"]["line"] = "AUTO"
 
     return starter_data
 

@@ -1,7 +1,9 @@
 """media helpers 契约测试。"""
 
 import json
+import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -54,10 +56,11 @@ class TestExtractAudioFfmpeg:
         video.write_bytes(b"00")
         calls = []
 
-        def fake_run(cmd, check, capture_output, text):
+        def fake_run(cmd, **_):
             calls.append(cmd)
-            audio.write_bytes(b"11")
-            return SimpleNamespace(returncode=0)
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"11")
+            return SimpleNamespace(returncode=0, stdout="{}")
 
         monkeypatch.setattr("subprocess.run", fake_run)
 
@@ -71,10 +74,62 @@ class TestExtractAudioFfmpeg:
         audio = tmp_path / "audio.wav"
         video.write_bytes(b"00")
 
-        def fake_run(cmd, check, capture_output, text):
+        def fake_run(cmd, **_):
+            if cmd[0] == "ffprobe":
+                return SimpleNamespace(returncode=0, stdout="{}")
             raise subprocess.CalledProcessError(returncode=1, cmd=cmd, stderr="failed")
 
         monkeypatch.setattr("subprocess.run", fake_run)
 
         with pytest.raises(RuntimeError, match="音频提取失败"):
             extract_audio_ffmpeg(video, audio)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要 ffmpeg")
+class TestInterruptedExtraction:
+    """提取到一半停下，继续时不能把半截音频当成完整的。"""
+
+    @pytest.fixture(params=["mp4", "mkv"])
+    def video(self, tmp_path, request):
+        path = tmp_path / f"video.{request.param}"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:d=30:r=5", "-f", "lavfi",
+                        "-i", "sine=300:d=30", "-c:a", "aac", "-pix_fmt", "yuv420p", str(path)], check=True)
+        return path
+
+    def test_failure_leaves_nothing_behind(self, video, tmp_path, monkeypatch):
+        real = subprocess.run
+
+        def stopped(cmd, **options):
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"RIFF" + bytes(100_000))
+                raise KeyboardInterrupt
+            return real(cmd, **options)
+
+        monkeypatch.setattr("subprocess.run", stopped)
+        audio = tmp_path / "out" / "audio.wav"
+        with pytest.raises(KeyboardInterrupt):
+            extract_audio_ffmpeg(video, audio)
+        assert list(audio.parent.iterdir()) == []
+
+    def test_video_with_a_wrong_duration_is_still_usable(self, video, tmp_path, monkeypatch):
+        """ffmpeg 正常结束却比标称的短：可能是视频自己标错了时长，照常使用，但下次不直接复用。"""
+        real = subprocess.run
+        monkeypatch.setattr("subprocess.run", lambda cmd, **options: real(
+            [*cmd[:-1], "-t", "10", cmd[-1]] if cmd[0] == "ffmpeg" else cmd, **options))
+        audio = tmp_path / "audio.wav"
+        extract_audio_ffmpeg(video, audio, reuse=True)
+        assert audio.stat().st_size == pytest.approx(10 * 32000, rel=0.02)
+        monkeypatch.undo()
+        extract_audio_ffmpeg(video, audio, reuse=True)
+        assert audio.stat().st_size == pytest.approx(30 * 32000, rel=0.02)
+
+    def test_only_a_complete_file_is_reused(self, video, tmp_path):
+        audio = tmp_path / "audio.wav"
+        extract_audio_ffmpeg(video, audio, reuse=True)
+        complete = audio.read_bytes()
+        audio.write_bytes(complete[:len(complete) // 2])  # 旧版本被强行结束时留下的
+        extract_audio_ffmpeg(video, audio, reuse=True)
+        assert audio.read_bytes() == complete
+        made = audio.stat().st_mtime_ns
+        extract_audio_ffmpeg(video, audio, reuse=True)
+        assert audio.stat().st_mtime_ns == made

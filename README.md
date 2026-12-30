@@ -18,13 +18,14 @@ B 站上有使用 VAT 翻译的视频实例（日语 VTuber → 中文字幕）�
 - [**白上吹雪 | 皇牌空战7**](https://www.bilibili.com/video/BV15kf7B9EwZ/) — 游戏实况，解说+操作
 - [**白上吹雪 | 马里奥赛车**](https://www.bilibili.com/video/BV1G1f7BQEkv/) — 短视频，高密度对话
 
-更多翻译视频见 [B 站空间](https://space.bilibili.com/37276818)（158+ 视频）。
+更多翻译视频见 [B 站空间](https://space.bilibili.com/37276818)（740+ 视频）。
 
 ---
 
 ## 目录
 
 - [开发与运行环境](#开发与运行环境)
+- [不用命令行（推荐给普通用户）](#不用命令行推荐给普通用户)
 - [首次跑通（本地文件最小路径）](#首次跑通本地文件最小路径)
 - [定位与特点](#定位与特点)
 - [处理流水线](#处理流水线)
@@ -37,6 +38,16 @@ B 站上有使用 VAT 翻译的视频实例（日语 VTuber → 中文字幕）�
 - [技术文档](#技术文档)
 - [致谢](#致谢)
 - [许可证](#许可证)
+
+---
+
+## 不用命令行（推荐给普通用户）
+
+**Windows 10 / 11**：从 [Releases](https://github.com/ZeyuanGuo/Video-Auto-Translator/releases) 下载 `VAT-Setup-版本号.exe` 并运行，点“安装”，然后双击桌面上的“视频翻译”图标。浏览器会打开一个网页，把视频拖进去，点“开始”就行。需要的模型和显卡组件会自动从国内源下载，电脑没有独立显卡也能用。逐步说明见 [安装说明](packaging/windows/安装说明.md)。
+
+**有 Docker 的 Linux 服务器**：运行 `packaging/docker/start.sh`，然后打开 `http://127.0.0.1:8094`。有 NVIDIA 显卡时自动使用。要让同一网络里的其他电脑也能打开，用 `VAT_LISTEN=0.0.0.0 VAT_WEB_PASSWORD=密码 packaging/docker/start.sh` 启动。
+
+安装包由 `python packaging/windows/build.py` 生成，可以在 Linux 上运行。推送 `v版本号` 标签时，GitHub Actions 会自动生成安装包并放到 Releases。
 
 ---
 
@@ -76,7 +87,7 @@ vat pipeline --url "/path/to/video.mp4" --title "demo"
 
 > ⚠️ VAT 主要在 **Linux 多 GPU 服务器**（Ubuntu 22.04, CUDA 12.x, 多张 RTX 4090）上开发和测试。
 >
-> 如果你在 **Windows 家用电脑**上运行，可能遇到以下问题：
+> **Windows 家用电脑**建议直接使用[安装包](#不用命令行推荐给普通用户)，Python、CUDA 组件、FFmpeg 和 yt-dlp 都由它准备好。如果要在 Windows 上自己搭命令行环境，可能遇到以下问题：
 > - CUDA / FFmpeg / yt-dlp 的路径和环境变量差异
 > - 多 GPU 调度相关功能未在 Windows 上测试
 > - 部分依赖（如 faster-whisper）在 Windows 上的安装可能需要额外步骤
@@ -87,7 +98,7 @@ vat pipeline --url "/path/to/video.mp4" --title "demo"
 
 ## 定位与特点
 
-VAT 的设计目标是**服务器端批量视频翻译**，而非面向单个视频的桌面工具。
+VAT 的设计目标是**服务器端批量视频翻译**，而非面向单个视频的桌面工具。只想偶尔翻译几个视频的话，可以用同一套流水线做成的[安装包](#不用命令行推荐给普通用户)。
 
 ### 架构定位
 
@@ -104,6 +115,7 @@ VAT 的设计目标是**服务器端批量视频翻译**，而非面向单个视
 - **状态可恢复**：进程崩溃后自动检测孤儿任务，重启即可继续
 - **Watch 模式**：自动监控 YouTube Playlist，发现新视频后自动提交全流程处理任务（详见 [Watch Mode 文档](docs/WATCH_MODE_SPEC.md)）
 - **跨进程资源锁**：多个 VAT 进程并发运行时，自动协调 YouTube 下载和 B站上传的速率，防止限流/风控
+- **存储与数据库可替换**：成品可以直接放在 NAS 上，数据库可以从 SQLite 换成 PostgreSQL，几台机器一起处理同一批视频。这些只在配置里写一次，流水线、命令行和 WebUI 的用法都不变（详见[几台机器一起处理](docs/multi_machine.md)）
 
 ---
 
@@ -155,7 +167,7 @@ Whisper 输出的片段通常零碎且不完整。本阶段使用 LLM 将这些�
 
 VAT 在此基础上的改动：
 - **上下文关联处理**：批量翻译时支持分 chunk 顺序执行并维护前文上下文（而非纯并行），以保持术语和风格一致性
-- 更灵活的模型配置（支持不同阶段使用不同 LLM 服务商，当前生产配置：断句 gpt-4o-mini / 优化 kimi-k2.5 / 翻译 gemini-3-flash）
+- 更灵活的模型配置（支持不同阶段使用不同 LLM 服务商，当前生产配置：断句 gpt-6.1-sol / 优化 gemini-3.8-flash / 翻译 gemini-3.8-flash）
 
 > **关于本地模型**：配置中支持填写本地 LLM 地址（如 Ollama），但目前未做专门适配和测试，实际效果未验证。如果需要在本项目中自动唤起本地服务（类似 GalTransl），尚未实现。主要是因为 gpt-4o-mini 的能力已经不足了，gpt-5-nano 才勉强可用——本地模型达到这个性能目前仍很困难
 
@@ -176,6 +188,8 @@ VAT 在此基础上的改动：
 - LLM 视频信息自动翻译（标题、简介、标签），翻译后自动进行译名标准化（港台用语→大陆标准，如"マリオ"→"马里奥"而非"马力欧"）
 - **直播视频处理**：三阶段策略（尝试 `live_from_start` 从头下载 → 等待直播结束 → VOD 下载），对上层流水线透明
 - **Upcoming 视频**：支持提交尚未发布的视频任务，download 阶段自动轮询等待视频发布后再下载
+- **线路自动切换**：可在 `proxy.candidates.downloader` 中按顺序填写多个代理，遇到 403、网络错误或“请确认你不是机器人”时自动换下一个；cookies 失效导致 403 时，会自动去掉 cookies 再试一次
+- **完整性检查**：下载后核对音视频时长与画质，不完整的文件不会进入后续阶段
 
 ### B 站上传
 
@@ -191,8 +205,9 @@ VAT 在此基础上的改动：
 
 ### 调度与并发
 
-- 多 GPU 任务调度：自动检测显卡，分配视频到不同 GPU
+- 多 GPU 任务调度：自动检测显卡，分配视频到不同 GPU；显卡都被别的程序占用时，任务会等到有显卡空出来再继续
 - 步骤级状态追踪：每个阶段独立记录状态，支持断点续传
+- 同一个视频同一时刻只由一个任务处理：重复提交时，后来的任务会等待前一个结束，再跳过已完成的阶段
 - 配置快照缓存：修改断句参数只重跑断句，不重跑 ASR
 - 多视频并行处理（可配置并发数）
 
@@ -209,7 +224,10 @@ Pipeline 对处理过程中的异常采用三级分类：
 核心原则：
 - **翻译零容忍**：翻译结果不允许有任何片段缺失。批量翻译失败会降级到单条翻译重试，但任何一条翻译失败都会导致整个阶段 FAILED。宁可让用户重跑，也不让缺失的翻译混入最终结果
 - **优化容忍网络抖动**：优化阶段容忍少量失败（不超过 max(2, 总批次数×5%)），失败的批次保留原文。超过阈值则判定为系统性问题，整体 FAILED
-- **不可重试错误 fail-fast**：API 认证失败、地区限制等配置错误不会重试，直接 FAILED
+- **断句不改原文**：断句只决定在哪里断开。LLM 返回的文字与原文相差超过 5% 时会要求它重做，仍然不符就保留这一段的原始分句
+- **不可重试错误 fail-fast**：API 认证失败、余额不足、地区限制等错误不会重试，直接 FAILED
+- **成品始终完整**：下载、压制的文件先在本机写完并检查，再搬到存储目录改名生效。中途断电或断网时，原来的成品不受影响；存储暂时断开时任务会等待它恢复
+- **数据库每日备份**：WebUI 运行期间每天自动备份一次 SQLite 数据库，放在存储目录的 `_database_backups` 下，保留最近 7 份
 - **非致命问题可追溯**：警告级别的问题写入数据库 `processing_notes` 字段，在 Web UI 视频详情页以 ⚠ 标识展示，用户无需翻阅日志即可发现
 
 ---
@@ -258,8 +276,9 @@ nano config/config.yaml
 
 | 配置项 | 说明 |
 |--------|------|
-| `storage.work_dir` | 工作目录（处理中间文件） |
-| `storage.output_dir` | 输出根目录（每个视频的输出路径 = `output_dir/video_id`，运行时计算，不存储在数据库中） |
+| `storage.work_dir` | 工作目录（处理中间文件，建议放在本机硬盘） |
+| `storage.output_dir` | 输出根目录（每个视频的输出路径 = `output_dir/video_id`，运行时计算，不存储在数据库中）。可以是 NAS 的挂载路径 |
+| `storage.database_path` | 数据库位置。默认是 SQLite 文件；几台机器共用时填 `postgresql://` 地址 |
 | `storage.models_dir` | 模型文件目录 |
 | `asr.model` | Whisper 模型（推荐 `large-v3`） |
 | `asr.language` | 源语言（如 `ja`） |
@@ -267,6 +286,7 @@ nano config/config.yaml
 | `llm.base_url` | 全局 LLM API 地址 |
 | `translator.llm.model` | 翻译使用的 LLM 模型 |
 | `translator.llm.enable_reflect` | 是否启用反思翻译 |
+| `web.access_password` | WebUI 的访问密码（留空则不需要密码） |
 
 各阶段（断句、翻译、优化）支持独立覆写 `api_key` / `base_url` / `model`，留空则继承全局配置。
 
@@ -425,6 +445,8 @@ data/videos/<VIDEO_ID>/
 └── final.<container>     # 嵌入字幕的最终视频（由 embedder.output_container 决定，通常为 mp4）
 ```
 
+成品目录在 NAS 或另一块硬盘上时，下载分片和压制中的临时文件放在 `storage.work_dir`；提取的音频放在系统临时目录。它们用完就删，不会占用成品目录。
+
 ---
 
 ## Web 管理界面
@@ -439,6 +461,8 @@ vat web
 # 或指定端口
 vat web --port 8080
 ```
+
+WebUI 默认监听所有网卡，同一网络里的其他设备也能打开。需要限制访问时，在 `config/config.yaml` 里设置 `web.access_password`，或启动时加 `--host 127.0.0.1` 只允许本机访问。
 
 ### 视频管理
 
@@ -497,7 +521,7 @@ vat web --port 8080
 
 ### 数据库浏览
 
-WebUI 内置 SQLite 数据库只读浏览器（`/database`），可直接查看所有数据表的结构和内容，支持分页、搜索、排序、JSON 字段展开。用于开发调试和数据检查。
+WebUI 内置数据库只读浏览器（`/database`），可直接查看所有数据表的结构和内容，支持分页、搜索、排序、JSON 字段展开。用于开发调试和数据检查。
 
 <p align="center">
   <img src="docs/assets/webui_database.png" alt="数据库浏览" width="90%">
@@ -538,16 +562,21 @@ vat/
 │   └── progress.py       #   进度追踪
 ├── web/                  # Web 管理界面（FastAPI + Jinja2）
 │   ├── app.py            #   应用入口 + 页面路由
-│   ├── jobs.py           #   任务管理器（子进程调度 + SQLite 持久化）
+│   ├── jobs.py           #   任务管理器（子进程调度 + 数据库持久化）
 │   ├── routes/           #   API 路由（视频/Playlist/任务/B站/提示词/Watch/数据库）
 │   └── templates/        #   Jinja2 + TailwindCSS 页面模板
 ├── cli/                  # CLI 命令（click）
-├── services/             # 业务逻辑层（Playlist 同步/Watch 服务/元信息管理）
+├── services/             # 业务逻辑层（Playlist 同步/Watch 服务/元信息管理/家用版的环境准备与快捷翻译）
+├── media/                # 音视频探测与音频提取
 ├── subtitle_utils/       # 字幕工具（文本对齐、格式定义）
 ├── utils/                # 通用工具（GPU 管理、日志、缓存、输出验证、跨进程资源锁）
-├── database.py           # SQLite 数据层（WAL 模式）
+├── storage.py            # 视频文件的统一存取（本地盘/NAS、断网等待、写完再生效）
+├── database.py           # 数据层（视频、任务、Playlist 的读写）
+├── db_engine.py          # 数据库连接（SQLite WAL 模式 / PostgreSQL）
+├── launcher.py           # 家用版启动器（检查程序、启动网页、异常退出后重启、数据库损坏时恢复）
 ├── config.py             # 配置管理（YAML + 环境变量）
 └── models.py             # 数据模型定义
+packaging/                # Windows 安装包与 Docker 的构建文件
 ```
 
 其中 `vat/cli/`、`vat/web/` 与 `vat/services/` 的模块文档可直接查看：[CLI 模块文档](vat/cli/readme.md)、[Web 模块文档](vat/web/readme.md)、[Services 模块文档](vat/services/readme.md)。
@@ -601,12 +630,12 @@ VAT 根据视频标题和简介自动识别场景类型（游戏、闲聊、歌�
 | [Qwen3-Omni Captioner 评估](docs/qwen3_omni_caption.md) | 音频摘要模型的复现、扩展测试、结论与后续建议 |
 | [提示词优化指南](docs/prompt_optimization_guide.md) | 翻译/优化提示词的编写方法 |
 | [GPU 分配规范（归档）](docs/archive/gpu_allocation_spec.md) | 多 GPU 调度策略 |
+| [几台机器一起处理](docs/multi_machine.md) | 共用存储与数据库的配置、切换和备份 |
 | [WebUI 手册](docs/webui_manual.md) | Web 界面功能详解与操作说明 |
 | [YouTube 字幕](docs/youtube_manual_subtitles.md) | YouTube 人工字幕检测与使用 |
 | [字幕样式指南](docs/subtitle_style_guide.md) | ASS 字幕样式模板说明 |
 | [多源下载设计（归档）](docs/archive/design_multi_source_download.md) | 本地文件/直链/YouTube 多源下载架构设计 |
 | [已知问题](docs/known_issues.md) | 已知限制与 LLM 成本参考 |
-| [网络与全流程健壮性](docs/ROBUSTNESS_AND_OPERATIONS.md) | 代理路由、真实生日流程证据、阶段合同与 Watch 上线门禁 |
 | [Watch Mode 文档](docs/WATCH_MODE_SPEC.md) | Watch 模式设计与实现 |
 | [ASR 增强实验](docs/ASR_ENHANCEMENT_EXPERIMENT.md) | 空 chunk 重试、分块参数调优等实验记录 |
 

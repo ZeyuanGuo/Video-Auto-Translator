@@ -131,7 +131,10 @@ class TestReplaceVideoRecovery:
             assert first["success"] is False
 
             second_uploader = _FakeUploader(edit_ok=True)
-            second = replace_video_with_recovery(db, second_uploader, 67890, new_video)
+            moved = tmp_path / "另一台机器的挂载点" / new_video.name  # 存储搬家后路径会变，文件没有变
+            moved.parent.mkdir()
+            new_video.rename(moved)
+            second = replace_video_with_recovery(db, second_uploader, 67890, moved)
 
             assert second["success"] is True
             assert db.get_task("vid-replace-resume", TaskStep.UPLOAD).status == TaskStatus.COMPLETED

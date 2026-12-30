@@ -9,7 +9,7 @@
 import asyncio
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Union
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -86,7 +86,7 @@ class AsyncEmbedderQueue:
         gpu_devices: List[int] = [0],
         max_concurrent_per_gpu: int = 1,
         persist_file: Optional[Path] = None,
-        database_path: Optional[Path] = None,
+        database_path: Optional[Union[str, Path]] = None,
         output_base_dir: Optional[Path] = None,
     ):
         """
@@ -102,7 +102,7 @@ class AsyncEmbedderQueue:
         self.gpu_devices = gpu_devices
         self.max_concurrent_per_gpu = max_concurrent_per_gpu
         self.persist_file = persist_file
-        self.database_path = Path(database_path).expanduser() if database_path else None
+        self.database_path = database_path or None
         self.output_base_dir = str(Path(output_base_dir).expanduser()) if output_base_dir else ""
         
         # 任务队列
@@ -410,7 +410,7 @@ def init_global_queue(
     gpu_devices: List[int] = [0],
     max_concurrent_per_gpu: int = 1,
     persist_file: Optional[Path] = None,
-    database_path: Optional[Path] = None,
+    database_path: Optional[Union[str, Path]] = None,
     output_base_dir: Optional[Path] = None,
 ):
     """初始化全局队列实例"""

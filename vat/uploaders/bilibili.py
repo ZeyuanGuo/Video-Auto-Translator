@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from .base import BaseUploader
 from vat.config import DIRECT_PROXY_SENTINEL
+from vat.storage import storage_for_file
 from vat.utils.logger import setup_logger
 from vat.utils.resource_lock import resource_lock
 
@@ -111,6 +112,8 @@ class BilibiliUploader(BaseUploader):
     直接使用 biliup 库的 Web 端 API 上传
     Cookie 通过 scripts/bilibili_login.py 获取
     """
+
+    allow_cpu_fallback = False
     
     def __init__(
         self,
@@ -121,6 +124,7 @@ class BilibiliUploader(BaseUploader):
         upload_interval: int = 0,
         max_concurrent_uploads: int = 1,
         proxy: Optional[str] = None,
+        allow_cpu_fallback: bool = False,
     ):
         """
         初始化B站上传器
@@ -130,6 +134,7 @@ class BilibiliUploader(BaseUploader):
             line: 上传线路 (AUTO/bda2/qn/ws)
             threads: 上传线程数
             proxy: 上传阶段代理；None 继承环境，DIRECT_PROXY_SENTINEL 强制直连
+            allow_cpu_fallback: 遮罩违规片段时显卡用不了是否改用处理器
         """
         if not BILIUP_AVAILABLE:
             raise ImportError("biliup 未安装，请运行: pip install biliup")
@@ -137,7 +142,7 @@ class BilibiliUploader(BaseUploader):
         self.cookies_file = Path(cookies_file).expanduser()
         self.line = line
         self.threads = threads
-        self.lock_db_path = str(Path(lock_db_path).expanduser()) if lock_db_path else ""
+        self.lock_db_path = str(lock_db_path or "")  # 可能是数据库地址，不能当成路径处理
         self.upload_interval = int(upload_interval or 0)
         self.max_concurrent_uploads = int(max_concurrent_uploads)
         self.proxy = (proxy or "").strip() or None
@@ -145,6 +150,7 @@ class BilibiliUploader(BaseUploader):
             raise ValueError(
                 f"max_concurrent_uploads 必须 >= 1，得到 {self.max_concurrent_uploads}"
             )
+        self.allow_cpu_fallback = allow_cpu_fallback
         self.cookie_data = None
         self._raw_cookie_data = None
         self._cookie_loaded = False
@@ -2093,7 +2099,10 @@ class BilibiliUploader(BaseUploader):
 
         _cb("开始遮罩处理...")
         ffmpeg = FFmpegWrapper()
-        masked_path = source_video.parent / f"{source_video.stem}_masked{source_video.suffix}"
+        # 遮罩文件上传后即删除，不写入网络存储
+        masked_path = storage_for_file(source_video).intermediate_path(
+            source_video, f"{source_video.stem}_masked{source_video.suffix}"
+        )
 
         ok = ffmpeg.mask_violation_segments(
             video_path=source_video,
@@ -2101,6 +2110,7 @@ class BilibiliUploader(BaseUploader):
             violation_ranges=all_ranges,
             mask_text=mask_text,
             margin_sec=margin_sec,
+            allow_cpu_fallback=self.allow_cpu_fallback,
         )
         if not ok:
             raise RuntimeError("遮罩处理失败")

@@ -209,9 +209,9 @@ def _insert_previous_watch_round(
         session_config = {"watch_candidate_policy": "newer-than-known"}
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            """INSERT OR IGNORE INTO watch_sessions
+            """INSERT INTO watch_sessions
                (session_id, playlist_ids, status, config, started_at)
-               VALUES (?, '["PL_test"]', 'stopped', ?, ?)""",
+               VALUES (?, '["PL_test"]', 'stopped', ?, ?) ON CONFLICT DO NOTHING""",
             (session_id, json.dumps(session_config), datetime.now().isoformat()),
         )
         conn.execute(
@@ -1040,6 +1040,7 @@ class TestWatchOnceMode:
         for signum, handler in previous_handlers.items():
             assert signal.getsignal(signum) == handler
 
+    @pytest.mark.skipif(bool(os.environ.get("VAT_TEST_ALL_ON_POSTGRES")), reason="子进程使用独立的 SQLite 文件")
     def test_real_sigterm_finishes_disposable_watch_session(self, tmp_path):
         db_path = tmp_path / "signal-watch.db"
         child_code = """
@@ -1795,7 +1796,7 @@ class TestFullLifecycle:
         
         conn = sqlite3.connect(tmp_db)
         conn.row_factory = sqlite3.Row
-        sess = conn.execute("SELECT * FROM watch_sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+        sess = conn.execute("SELECT * FROM watch_sessions ORDER BY started_at DESC LIMIT 1").fetchone()
         conn.close()
         
         assert sess['status'] == 'stopped'
@@ -1825,7 +1826,7 @@ class TestFullLifecycle:
         
         conn = sqlite3.connect(tmp_db)
         conn.row_factory = sqlite3.Row
-        sess_err = conn.execute("SELECT * FROM watch_sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+        sess_err = conn.execute("SELECT * FROM watch_sessions ORDER BY started_at DESC LIMIT 1").fetchone()
         conn.close()
         
         assert sess_err['status'] == 'error'

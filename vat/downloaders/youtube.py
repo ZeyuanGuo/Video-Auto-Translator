@@ -81,6 +81,9 @@ _VIDEO_PERMANENTLY_UNAVAILABLE_PATTERNS = [
     r'This video requires payment',
 ]
 
+# 账号 cookie 过期时得到的错误。视频真的不可用时也会这样，所以要不带 cookie 再确认一次
+_COOKIES_REFUSED = re.compile(r"HTTP Error 403|Video unavailable|This content isn.t available", re.IGNORECASE)
+
 _RESTRICTED_YOUTUBE_AVAILABILITY = {"private", "premium_only", "subscriber_only"}
 _RESTRICTED_YOUTUBE_TITLE = re.compile(
     r"members?\s*[- ]\s*only|membership\s+only|メン限|メンバー限定",
@@ -405,7 +408,7 @@ class YouTubeDownloader(PlatformDownloader):
         self.cookies_file = cookies_file or ""
         self.remote_components = remote_components or []
         self.trust_env = bool(trust_env)
-        self.lock_db_path = str(Path(lock_db_path).expanduser()) if lock_db_path else ""
+        self.lock_db_path = str(lock_db_path or "")  # 可能是数据库地址，不能当成路径处理
         self.download_cooldown = float(download_cooldown or 0)
         self.max_concurrent_downloads = int(max_concurrent_downloads)
         if self.max_concurrent_downloads < 1:
@@ -532,7 +535,37 @@ class YouTubeDownloader(PlatformDownloader):
             "read timed out",
             "connection timed out",
             "timeout",
+            "not a bot",  # 这条线路的出口被 YouTube 要求登录验证，其他线路通常不会
         ))
+
+    def _drop_refused_cookies(self, ydl_opts: Dict[str, Any], error_msg: str) -> Optional[Dict[str, Any]]:
+        """带着账号 cookie 被拒绝时，返回不带 cookie 的配置，在同一条线路上再试一次。
+
+        cookie 过期后，媒体文件一律返回 403，查询信息则会得到“视频不可用”，而不带 cookie 时都正常。
+        """
+        if not ydl_opts.get("cookiefile") or not _COOKIES_REFUSED.search(error_msg or ""):
+            return None
+        logger.warning(
+            "带 YouTube cookie 的请求被拒绝，改为不带 cookie 重试。"
+            f"经常出现时请重新导出 cookie 并更新 {self.cookies_file}"
+        )
+        return {key: value for key, value in ydl_opts.items() if key not in ("cookiefile", "extractor_args")}
+
+    def _extract_info(self, url: str, ydl_opts: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """查询一次视频信息。带 cookie 被拒绝时，不带 cookie 再查一次才下结论。"""
+        while True:
+            effective_opts, isolated_cookie = self._materialize_isolated_cookiefile(ydl_opts)
+            try:
+                with YoutubeDL(effective_opts) as ydl:
+                    return ydl.extract_info(url, download=False)
+            except Exception as exc:
+                without_cookies = self._drop_refused_cookies(ydl_opts, str(exc))
+                if without_cookies is None:
+                    raise
+                ydl_opts = without_cookies
+            finally:
+                if isolated_cookie is not None:
+                    isolated_cookie.unlink(missing_ok=True)
 
     @staticmethod
     def _available_max_height(info: Dict[str, Any]) -> int:
@@ -804,13 +837,9 @@ class YouTubeDownloader(PlatformDownloader):
         proxy_index = 0
         
         while True:
-            isolated_cookie = None
             try:
-                effective_opts, isolated_cookie = self._materialize_isolated_cookiefile(ydl_opts)
-                with YoutubeDL(effective_opts) as ydl:
-                    logger.info(f"正在提取视频信息: {url}")
-                    info = ydl.extract_info(url, download=False)
-                
+                logger.info(f"正在提取视频信息: {url}")
+                info = self._extract_info(url, ydl_opts)
                 if info is None:
                     raise RuntimeError(f"无法获取视频信息: {url}")
                 
@@ -869,7 +898,7 @@ class YouTubeDownloader(PlatformDownloader):
                 
                 if not _is_retryable_network_error(error_msg):
                     # 不可重试（YouTube 限制等），立即失败
-                    raise RuntimeError(f"无法获取视频信息: {url}") from e
+                    raise RuntimeError(f"无法获取视频信息: {url}（{error_msg}）") from e
                 
                 # 可重试的网络错误
                 if total_waited >= _RETRY_MAX_TOTAL_SEC:
@@ -879,15 +908,12 @@ class YouTubeDownloader(PlatformDownloader):
                     ) from e
                 
                 logger.warning(
-                    f"[网络瞬态错误][proxy={effective_opts.get('proxy', '') or 'DIRECT/env'}] {error_msg[:120]}... "
+                    f"[网络瞬态错误][proxy={ydl_opts.get('proxy', '') or 'DIRECT/env'}] {error_msg[:120]}... "
                     f"等待 {wait_sec}s 后重试（已等待 {total_waited}s/{_RETRY_MAX_TOTAL_SEC}s）"
                 )
                 time.sleep(wait_sec)
                 total_waited += wait_sec
                 wait_sec = min(wait_sec * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
-            finally:
-                if isolated_cookie is not None:
-                    isolated_cookie.unlink(missing_ok=True)
     
     def _download_with_retry(self, url: str, ydl_opts: dict, video_id: str) -> None:
         """下载视频文件，遇到瞬态网络错误时自动等待重试
@@ -907,6 +933,8 @@ class YouTubeDownloader(PlatformDownloader):
         android_fallback_attempted = False
         direct_fallback_attempted = False
         proxy_index = 0
+        # 一条线路上去掉的 cookie，换线路后要恢复：有的视频、有的出口必须登录才能下载
+        account_opts = {key: ydl_opts[key] for key in ("cookiefile", "extractor_args") if key in ydl_opts}
         
         while True:
             isolated_cookie = None
@@ -921,6 +949,10 @@ class YouTubeDownloader(PlatformDownloader):
                 
                 if ret_code != 0:
                     error_msg = getattr(ydl_logger, 'last_error', '') or f"yt-dlp 返回码 {ret_code}"
+                    without_cookies = self._drop_refused_cookies(ydl_opts, error_msg)
+                    if without_cookies is not None:
+                        ydl_opts = without_cookies
+                        continue
                     if (
                         (
                             self._is_proxy_rotation_error(error_msg)
@@ -929,8 +961,7 @@ class YouTubeDownloader(PlatformDownloader):
                         and proxy_index + 1 < len(self.proxy_candidates)
                     ):
                         proxy_index += 1
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts['proxy'] = self.proxy_candidates[proxy_index]
+                        ydl_opts = {**ydl_opts, **account_opts, 'proxy': self.proxy_candidates[proxy_index]}
                         android_fallback_attempted = False
                         direct_fallback_attempted = False
                         logger.warning(
@@ -978,6 +1009,11 @@ class YouTubeDownloader(PlatformDownloader):
                         ydl_opts.pop('extractor_args', None)
                         continue
 
+                without_cookies = self._drop_refused_cookies(ydl_opts, error_msg)
+                if without_cookies is not None:
+                    ydl_opts = without_cookies
+                    continue
+
                 if (
                     not android_fallback_attempted
                     and (
@@ -987,8 +1023,7 @@ class YouTubeDownloader(PlatformDownloader):
                 ):
                     if proxy_index + 1 < len(self.proxy_candidates):
                         proxy_index += 1
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts['proxy'] = self.proxy_candidates[proxy_index]
+                        ydl_opts = {**ydl_opts, **account_opts, 'proxy': self.proxy_candidates[proxy_index]}
                         android_fallback_attempted = False
                         direct_fallback_attempted = False
                         logger.warning(
@@ -1115,6 +1150,7 @@ class YouTubeDownloader(PlatformDownloader):
             outtmpl = live_opts.get('outtmpl')
             if not outtmpl:
                 raise RuntimeError("直播下载缺少 outtmpl，无法隔离校验每次尝试的输出")
+            output_dir.mkdir(parents=True, exist_ok=True)  # 等待开播很久时，空目录可能已被清理
             attempt_dir = Path(tempfile.mkdtemp(
                 prefix=f".{video_id}.live-",
                 dir=output_dir,
@@ -1310,7 +1346,6 @@ class YouTubeDownloader(PlatformDownloader):
                 continue
             
             # 重新提取视频信息检查直播状态
-            isolated_cookie = None
             try:
                 check_opts = self._build_video_info_ydl_opts()
                 # download=False still validates the default format selector;
@@ -1321,18 +1356,13 @@ class YouTubeDownloader(PlatformDownloader):
                     check_opts['proxy'] = self.proxy_candidates[(poll_count - 1) % len(self.proxy_candidates)]
                 check_opts['extractor_args'] = {'youtube': {'player_client': list(_RESILIENT_DOWNLOAD_PLAYER_CLIENTS)}}
                 
-                check_opts, isolated_cookie = self._materialize_isolated_cookiefile(check_opts)
-                with YoutubeDL(check_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
+                info = self._extract_info(url, check_opts)
             except Exception as e:
                 error_msg = str(e)
                 if not is_upcoming_event_error(error_msg) and is_video_permanently_unavailable(error_msg):
                     raise RuntimeError(f"直播视频永久不可用: {e}") from e
                 logger.warning(f"[直播] 轮询状态失败: {e}，继续等待...")
                 continue
-            finally:
-                if isolated_cookie is not None:
-                    isolated_cookie.unlink(missing_ok=True)
 
             if time.monotonic() - wait_started >= _LIVE_MAX_WAIT_SEC:
                 continue
@@ -1621,13 +1651,9 @@ class YouTubeDownloader(PlatformDownloader):
                     ydl_opts['proxy'] = candidate_proxy
                 elif self.trust_env:
                     ydl_opts.pop('proxy', None)
-                isolated_cookie = None
 
                 try:
-                    ydl_opts, isolated_cookie = self._materialize_isolated_cookiefile(ydl_opts)
-                    with YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
-
+                    info = self._extract_info(url, ydl_opts)
                     if info is None:
                         last_error_msg = 'yt-dlp extract_info 返回 None（原因未知）'
                         if use_mweb_client:
@@ -1664,9 +1690,6 @@ class YouTubeDownloader(PlatformDownloader):
                     if self._is_proxy_rotation_error(error_msg):
                         candidate_should_rotate = True
                         break
-                finally:
-                    if isolated_cookie is not None:
-                        isolated_cookie.unlink(missing_ok=True)
 
             if candidate_should_rotate and candidate_index + 1 < len(candidate_proxies):
                 logger.warning(

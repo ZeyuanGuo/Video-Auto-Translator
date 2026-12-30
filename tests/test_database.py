@@ -8,6 +8,7 @@ import os
 import tempfile
 import pytest
 import sqlite3
+from vat import db_engine
 from vat.database import Database
 from vat.models import (
     Video, Task, Playlist, TaskStep, TaskStatus, SourceType,
@@ -775,9 +776,7 @@ class TestDatabaseVersion:
 
     def test_tables_exist(self, db):
         with db.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tables = {row['name'] for row in cursor.fetchall()}
+            tables = set(db_engine.table_names(conn))
             for expected in ['videos', 'tasks', 'playlists', 'playlist_videos', 'db_version']:
                 assert expected in tables, f"表 {expected} 不存在"
 

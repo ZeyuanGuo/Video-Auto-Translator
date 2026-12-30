@@ -128,6 +128,24 @@ class _NvencSessionManager:
 # 模块级单例
 _nvenc_manager = _NvencSessionManager()
 
+# 自带字体，任何系统上都在；遮罩文字和字幕用同一套
+_BUNDLED_CJK_FONT = Path(__file__).resolve().parent.parent / "resources" / "fonts" / "NotoSansCJKsc-VF.ttf"
+
+# 能原样放进 mp4、常见播放器也认的音频格式；其它格式需要转成 aac，否则无法写入或没有声音
+_MP4_AUDIO_FORMATS = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac", "vorbis"}
+
+
+def _filter_value(value: Union[str, Path]) -> str:
+    """把路径或文字写成 ffmpeg 滤镜参数。
+
+    ffmpeg 会解析两遍：滤镜图一遍，滤镜参数一遍。先为参数那一遍转义反斜杠、单引号和冒号，
+    再用单引号整体包住给滤镜图那一遍；包在单引号里的内容不能再含单引号，需要断开后单独转义。
+    """
+    text = value.as_posix() if isinstance(value, Path) else value
+    for char in ("\\", "'", ":"):
+        text = text.replace(char, "\\" + char)
+    return "'" + text.replace("'", "'\\''") + "'"
+
 
 def _format_time(seconds: float) -> str:
     """格式化时间为 MM:SS 或 HH:MM:SS"""
@@ -395,7 +413,8 @@ class FFmpegWrapper:
         subtitle_style: Optional[str] = None,
         style_dir: Optional[str] = None,
         reference_height: int = 720,
-        max_nvenc_sessions: int = 5
+        max_nvenc_sessions: int = 5,
+        allow_cpu_fallback: bool = False,
     ) -> bool:
         """
         硬字幕嵌入（烧录到视频画面）
@@ -415,10 +434,33 @@ class FFmpegWrapper:
             style_dir: 样式文件目录（仅ASS格式需要）
             reference_height: 参考高度，用于样式缩放（默认720）
             max_nvenc_sessions: 每张 GPU 最大并发 NVENC 会话数（默认 5）
+            allow_cpu_fallback: 显卡不能编码或编码失败时改用处理器（默认失败就报错）
             
         Returns:
             是否成功
         """
+        if allow_cpu_fallback:
+            return self._embed_subtitle_hard_with_fallback(
+                video_path=video_path,
+                subtitle_path=subtitle_path,
+                output_path=output_path,
+                progress_callback=progress_callback,
+                subtitle_options=dict(
+                    fonts_dir=fonts_dir,
+                    subtitle_style=subtitle_style,
+                    style_dir=style_dir,
+                    reference_height=reference_height,
+                ),
+                encode_options=dict(
+                    video_codec=video_codec,
+                    audio_codec=audio_codec,
+                    crf=crf,
+                    preset=preset,
+                    gpu_device=gpu_device,
+                    max_nvenc_sessions=max_nvenc_sessions,
+                ),
+            )
+
         if not self._prepare_hard_embed_preflight(
             video_path=video_path,
             subtitle_path=subtitle_path,
@@ -465,6 +507,86 @@ class FFmpegWrapper:
             progress_callback=progress_callback,
             temp_files_to_cleanup=temp_files_to_cleanup,
         )
+
+    def _embed_subtitle_hard_with_fallback(
+        self,
+        *,
+        video_path: Path,
+        subtitle_path: Path,
+        output_path: Path,
+        progress_callback: Optional[Callable[[str, str], None]],
+        subtitle_options: Dict[str, Any],
+        encode_options: Dict[str, Any],
+    ) -> bool:
+        """优先用显卡编码；显卡不能用或中途失败时改用处理器重新编码。"""
+        if encode_options["gpu_device"] != "cpu" and self.can_encode_on_gpu(encode_options["video_codec"]):
+            try:
+                if self.embed_subtitle_hard(
+                    video_path, subtitle_path, output_path,
+                    progress_callback=progress_callback, **subtitle_options, **encode_options,
+                ):
+                    return True
+            except RuntimeError as exc:
+                logger.warning(f"显卡编码失败: {exc}")
+            logger.warning("显卡编码没有成功，改用处理器重新编码")
+
+        for path in (video_path, subtitle_path):
+            if not path.exists():
+                logger.error(f"文件不存在: {path}")
+                return False
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_files, vf = self._plan_hard_embed_subtitle_inputs(
+            video_path=video_path, subtitle_path=subtitle_path, **subtitle_options,
+        )
+        try:
+            return self._run_ffmpeg_embed_process(
+                cmd=[
+                    'ffmpeg', '-i', str(video_path),
+                    '-vf', f"{vf},{self._EVEN_SIZE}",
+                    *self._cpu_encoder_params(encode_options["crf"]),
+                    '-c:a', self._mp4_audio_codec(video_path, output_path, encode_options["audio_codec"]),
+                    '-movflags', '+faststart',
+                    '-y', str(output_path),
+                ],
+                output_path=output_path,
+                progress_callback=progress_callback,
+            )
+        finally:
+            self._cleanup_hard_embed_temp_files(temp_files_to_cleanup=temp_files)
+
+    # yuv420p 要求宽高是偶数；手机录屏等视频可能不是，补一列或一行黑边
+    _EVEN_SIZE = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+
+    @staticmethod
+    def _cpu_encoder_params(crf: int) -> List[str]:
+        """处理器编码统一用 H.264：任何播放器都能放，速度也最快。"""
+        # 配置里的 crf 是给 H.265 用的，同等画质下 H.264 的数值要低 5 左右
+        return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(min(23, max(18, crf - 5))), '-pix_fmt', 'yuv420p']
+
+    @staticmethod
+    def _mp4_audio_codec(video_path: Path, output_path: Path, audio_codec: str) -> str:
+        """要求原样保留音频、但 mp4 放不下这种格式时改用 aac。"""
+        if audio_codec != 'copy' or output_path.suffix.lower() != '.mp4':
+            return audio_codec
+        info = probe_media_info(video_path) or {}
+        source = (info.get('audio') or {}).get('codec')
+        return 'copy' if not source or source in _MP4_AUDIO_FORMATS else 'aac'
+
+    def can_encode_on_gpu(self, video_codec: str = 'h264') -> bool:
+        """真的用显卡编一小段，确认驱动、显卡和 ffmpeg 三者配得上。"""
+        encoder = {'libx265': 'hevc_nvenc', 'hevc': 'hevc_nvenc', 'av1': 'av1_nvenc'}.get(video_codec, 'h264_nvenc')
+        try:
+            result = subprocess.run(
+                ['ffmpeg', '-hide_banner', '-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=640x360:r=25',
+                 '-frames:v', '5', '-c:v', encoder, '-f', 'null', '-'],
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.info(f"显卡编码试运行没有完成: {exc}")
+            return False
+        if result.returncode != 0:
+            logger.info(f"显卡不能编码 {encoder}: {result.stderr.strip()[-300:]}")
+        return result.returncode == 0
 
     def embed_subtitle_hard_chunked(
         self,
@@ -753,16 +875,10 @@ class FFmpegWrapper:
         fonts_dir: Optional[str],
     ) -> str:
         """构建硬字幕合成使用的字幕滤镜。"""
-        subtitle_path_escaped = Path(processed_subtitle).as_posix().replace(":", r"\:")
-
-        if subtitle_ext == '.ass':
-            vf = f"ass='{subtitle_path_escaped}'"
-            if fonts_dir:
-                fonts_dir_escaped = Path(fonts_dir).as_posix().replace(":", r"\:")
-                vf += f":fontsdir='{fonts_dir_escaped}'"
-            return vf
-
-        return f"subtitles='{subtitle_path_escaped}'"
+        subtitle = _filter_value(Path(processed_subtitle))
+        if subtitle_ext != '.ass':
+            return f"subtitles={subtitle}"
+        return f"ass={subtitle}" + (f":fontsdir={_filter_value(Path(fonts_dir))}" if fonts_dir else "")
 
     def _probe_hard_embed_original_bitrate(self, video_path: Path) -> int:
         """探测硬字幕合成使用的原视频码率。"""
@@ -807,6 +923,7 @@ class FFmpegWrapper:
         original_bitrate: int,
     ) -> List[str]:
         """构建硬字幕合成使用的 FFmpeg 命令。"""
+        audio_codec = self._mp4_audio_codec(video_path, output_path, audio_codec)
         ffmpeg_gpu_id = self._resolve_ffmpeg_gpu_id(gpu_id)
 
         if video_codec in ['libx265', 'hevc']:
@@ -1134,7 +1251,7 @@ class FFmpegWrapper:
 
     @staticmethod
     def _find_cjk_font() -> Optional[str]:
-        """查找系统中可用的 CJK（中日韩）字体文件路径
+        """查找系统中可用的 CJK（中日韩）字体文件路径，系统里没有时用自带的
         
         Returns:
             字体文件绝对路径，未找到返回 None
@@ -1169,9 +1286,9 @@ class FFmpegWrapper:
                 if Path(candidate).exists():
                     return candidate
         except Exception as e:
-            logger.warning(f"查找 CJK 字体失败: {e}")
+            logger.debug(f"系统字体查询不可用: {e}")
         
-        return None
+        return str(_BUNDLED_CJK_FONT) if _BUNDLED_CJK_FONT.exists() else None
 
     def _prepare_mask_violation_context(
         self,
@@ -1215,12 +1332,11 @@ class FFmpegWrapper:
         vf_parts = []
         af_parts = []
 
-        escaped_text = mask_text.replace("'", "\\'").replace(":", "\\:")
+        escaped_text = _filter_value(mask_text)
         fontsize = max(24, height // 30)
         cjk_font = self._find_cjk_font()
         if cjk_font:
-            escaped_font = cjk_font.replace(":", "\\:").replace("'", "\\'")
-            font_param = f":fontfile='{escaped_font}'"
+            font_param = f":fontfile={_filter_value(Path(cjk_font))}"
             logger.info(f"使用 CJK 字体: {cjk_font}")
         else:
             logger.warning("未找到 CJK 字体，中文文字可能无法正常显示")
@@ -1232,7 +1348,7 @@ class FFmpegWrapper:
                 f":enable='between(t,{start},{end})'"
             )
             vf_parts.append(
-                f"drawtext=text='{escaped_text}'"
+                f"drawtext=text={escaped_text}:expansion=none"
                 f"{font_param}"
                 f":fontsize={fontsize}:fontcolor=white"
                 f":x=(w-text_w)/2:y=(h-text_h)/2"
@@ -1300,12 +1416,12 @@ class FFmpegWrapper:
         *,
         video_path: Path,
         output_path: Path,
-        gpu_id: int,
+        gpu_id: Optional[int],
         cmd: List[str],
     ) -> bool:
-        """执行违规遮罩运行阶段并确保释放 NVENC 会话。"""
+        """执行违规遮罩运行阶段并确保释放 NVENC 会话。gpu_id 为 None 表示用处理器。"""
         try:
-            logger.info(f"开始遮罩处理 (GPU {gpu_id})...")
+            logger.info(f"开始遮罩处理 ({'处理器' if gpu_id is None else f'GPU {gpu_id}'})...")
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -1337,7 +1453,8 @@ class FFmpegWrapper:
             logger.error(f"遮罩处理异常: {e}")
             return False
         finally:
-            _nvenc_manager.release(gpu_id)
+            if gpu_id is not None:
+                _nvenc_manager.release(gpu_id)
 
     def mask_violation_segments(
         self,
@@ -1347,6 +1464,7 @@ class FFmpegWrapper:
         mask_text: str = "此处内容因平台合规要求已被遮罩",
         gpu_device: str = "auto",
         margin_sec: float = 1.0,
+        allow_cpu_fallback: bool = False,
     ) -> bool:
         """
         遮罩视频中的违规时间段：用黑屏+说明文字替换违规片段，音频静音。
@@ -1361,6 +1479,7 @@ class FFmpegWrapper:
             mask_text: 遮罩区域显示的说明文字
             gpu_device: GPU 设备 ("auto" / "cuda:N")
             margin_sec: 每段前后额外扩展的安全边距（秒）
+            allow_cpu_fallback: 显卡不能编码或编码失败时改用处理器（默认失败就报错）
             
         Returns:
             是否成功
@@ -1387,6 +1506,9 @@ class FFmpegWrapper:
             mask_text=mask_text,
         )
 
+        if allow_cpu_fallback and (gpu_device == "cpu" or not self.can_encode_on_gpu('hevc')):
+            return self._mask_on_cpu(video_path=video_path, output_path=output_path, vf=vf, af=af)
+
         planned_execution = self._plan_mask_violation_execution(
             video_path=video_path,
             output_path=output_path,
@@ -1399,11 +1521,28 @@ class FFmpegWrapper:
             return False
 
         gpu_id, cmd = planned_execution
-        return self._run_mask_violation_runtime_stage(
+        success = self._run_mask_violation_runtime_stage(
             video_path=video_path,
             output_path=output_path,
             gpu_id=gpu_id,
             cmd=cmd,
+        )
+        if not success and allow_cpu_fallback:
+            logger.warning("显卡编码没有成功，改用处理器重新编码")
+            return self._mask_on_cpu(video_path=video_path, output_path=output_path, vf=vf, af=af)
+        return success
+
+    def _mask_on_cpu(self, *, video_path: Path, output_path: Path, vf: str, af: str) -> bool:
+        """用处理器完成遮罩。"""
+        return self._run_mask_violation_runtime_stage(
+            video_path=video_path,
+            output_path=output_path,
+            gpu_id=None,
+            cmd=[
+                'ffmpeg', '-i', str(video_path), '-vf', f"{vf},{self._EVEN_SIZE}", '-af', af,
+                *self._cpu_encoder_params(crf=25),
+                '-c:a', 'aac', '-movflags', '+faststart', '-y', str(output_path),
+            ],
         )
 
     @staticmethod

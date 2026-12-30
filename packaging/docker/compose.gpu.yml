@@ -1,0 +1,11 @@
+services:
+  vat:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: all  # 压制视频要用到 video；WSL 上单独写 video 会启动失败
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -358,7 +358,7 @@ def asr_data_from_ass(ass_str: str) -> "ASRData":
                 temp_segments[time_key].translated_text = text
             else:
                 temp_segments[time_key].text = text
-        else:
+        elif not style.endswith("_Base"):  # 发光底层与正文是同一句，不能算成两句
             segments.append(ASRDataSeg(text, start_time, end_time))
 
     if has_translation:

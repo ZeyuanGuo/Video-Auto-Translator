@@ -1,19 +1,19 @@
 """
 数据库可视化 API
 
-提供 SQLite 数据库的只读浏览功能：
+提供数据库的只读浏览功能：
 - 列出所有表及其 schema
 - 分页浏览表数据
 - 全文搜索（跨所有文本列）
 - JSON 字段展开查看
 """
 import json
-import sqlite3
 from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import JSONResponse
 
+from vat import db_engine
 from vat.web.deps import get_web_config
 
 router = APIRouter(prefix="/api/database", tags=["database"])
@@ -25,12 +25,9 @@ def _get_db_path() -> str:
     return str(config.storage.database_path)
 
 
-def _get_connection() -> sqlite3.Connection:
+def _get_connection():
     """获取只读数据库连接"""
-    db_path = _get_db_path()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return db_engine.connect(_get_db_path(), read_only=True)
 
 
 @router.get("/tables")
@@ -39,28 +36,16 @@ async def list_tables():
     conn = _get_connection()
     try:
         cursor = conn.cursor()
-        # 获取所有表名
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        tables = [row['name'] for row in cursor.fetchall()]
+        tables = db_engine.table_names(conn)
         
         result = []
         for table in tables:
             # 行数
-            cursor.execute(f"SELECT COUNT(*) as cnt FROM [{table}]")
+            cursor.execute(f'SELECT COUNT(*) as cnt FROM "{table}"')
             count = cursor.fetchone()['cnt']
             
             # 列信息
-            cursor.execute(f"PRAGMA table_info([{table}])")
-            columns = [
-                {
-                    'name': col['name'],
-                    'type': col['type'],
-                    'notnull': bool(col['notnull']),
-                    'pk': bool(col['pk']),
-                    'default': col['dflt_value'],
-                }
-                for col in cursor.fetchall()
-            ]
+            columns = db_engine.table_columns(conn, table)
             
             result.append({
                 'name': table,
@@ -93,13 +78,11 @@ async def query_table(
         cursor = conn.cursor()
         
         # 验证表存在
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
-        if not cursor.fetchone():
+        if table_name not in db_engine.table_names(conn):
             raise HTTPException(status_code=404, detail=f"表不存在: {table_name}")
         
         # 获取列信息
-        cursor.execute(f"PRAGMA table_info([{table_name}])")
-        columns = [col['name'] for col in cursor.fetchall()]
+        columns = [col['name'] for col in db_engine.table_columns(conn, table_name)]
         
         # 构建查询
         where_clauses = []
@@ -109,7 +92,7 @@ async def query_table(
         if search:
             search_conditions = []
             for col in columns:
-                search_conditions.append(f"CAST([{col}] AS TEXT) LIKE ?")
+                search_conditions.append(f'CAST("{col}" AS TEXT) LIKE ?')
                 params.append(f"%{search}%")
             where_clauses.append(f"({' OR '.join(search_conditions)})")
         
@@ -119,25 +102,25 @@ async def query_table(
             col_name = col_name.strip()
             col_value = col_value.strip()
             if col_name in columns:
-                where_clauses.append(f"CAST([{col_name}] AS TEXT) LIKE ?")
+                where_clauses.append(f'CAST("{col_name}" AS TEXT) LIKE ?')
                 params.append(f"%{col_value}%")
         
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         
         # 排序
         if sort_by and sort_by in columns:
-            order_sql = f"ORDER BY [{sort_by}] {sort_dir}"
+            order_sql = f'ORDER BY "{sort_by}" {sort_dir}'
         else:
             order_sql = ""
         
         # 计数
-        count_sql = f"SELECT COUNT(*) as cnt FROM [{table_name}] {where_sql}"
+        count_sql = f'SELECT COUNT(*) as cnt FROM "{table_name}" {where_sql}'
         cursor.execute(count_sql, params)
         total = cursor.fetchone()['cnt']
         
         # 分页查询
         offset = (page - 1) * page_size
-        data_sql = f"SELECT * FROM [{table_name}] {where_sql} {order_sql} LIMIT ? OFFSET ?"
+        data_sql = f'SELECT * FROM "{table_name}" {where_sql} {order_sql} LIMIT ? OFFSET ?'
         cursor.execute(data_sql, params + [page_size, offset])
         
         rows = []
@@ -178,17 +161,15 @@ async def get_row(
     try:
         cursor = conn.cursor()
         
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
-        if not cursor.fetchone():
+        if table_name not in db_engine.table_names(conn):
             raise HTTPException(status_code=404, detail=f"表不存在: {table_name}")
         
-        cursor.execute(f"PRAGMA table_info([{table_name}])")
-        columns = [col['name'] for col in cursor.fetchall()]
+        columns = [col['name'] for col in db_engine.table_columns(conn, table_name)]
         
         if key_column not in columns:
             raise HTTPException(status_code=400, detail=f"列不存在: {key_column}")
         
-        cursor.execute(f"SELECT * FROM [{table_name}] WHERE [{key_column}] = ?", (key_value,))
+        cursor.execute(f'SELECT * FROM "{table_name}" WHERE CAST("{key_column}" AS TEXT) = ?', (key_value,))
         row = cursor.fetchone()
         
         if not row:

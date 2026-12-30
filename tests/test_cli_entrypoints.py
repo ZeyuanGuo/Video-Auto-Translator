@@ -4,6 +4,7 @@ import importlib
 import sys
 from types import SimpleNamespace
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -97,6 +98,7 @@ def test_init_command_returns_nonzero_on_write_failure(monkeypatch):
 
 
 def test_vocal_separator_model_download_uses_local_opener_without_installing_global(monkeypatch, tmp_path):
+    pytest.importorskip("torch", reason="人声分离是可选功能，需要另装 PyTorch")
     from vat.asr.vocal_separation.separator import VocalSeparator
 
     observed = {}

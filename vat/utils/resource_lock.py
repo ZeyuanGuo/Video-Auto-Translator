@@ -1,7 +1,7 @@
 """
 跨进程资源协调锁
 
-基于 SQLite 实现的跨进程 permit 锁 + 冷却时间控制，用于限制 YouTube 下载和 B站上传的并发速率。
+基于共用数据库实现的跨进程 permit 锁 + 冷却时间控制，用于限制 YouTube 下载和 B站上传的并发速率。
 
 核心机制：
 - permit 锁：同一时间某类资源最多允许 N 个持有者（默认 N=1）
@@ -16,15 +16,16 @@
 
 import atexit
 import os
-import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from uuid import uuid4
 
+from vat import db_engine
+from vat.utils import process
 from vat.utils.logger import setup_logger
 
 logger = setup_logger("resource_lock")
@@ -42,8 +43,7 @@ _HEARTBEAT_TIMEOUT = _HEARTBEAT_INTERVAL * 3  # 90 秒
 _POLL_MIN_INTERVAL = 0.1
 _POLL_MAX_INTERVAL = 15.0
 
-# SQLite 连接配置
-_BUSY_TIMEOUT_MS = 30_000
+# 等待其他写入者的时间（秒）
 _CONNECT_TIMEOUT_S = 30
 
 
@@ -77,12 +77,13 @@ class ResourceLock:
             do_download()
 
     Args:
-        db_path: SQLite 数据库文件路径（通常与主数据库相同）
+        db_path: 数据库位置（与主数据库相同）
         resource_type: 资源类型标识（如 'youtube_download', 'bilibili_upload'）
         cooldown_seconds: 冷却时间（秒），锁释放后需等待此时间才允许下一次获取
         timeout_seconds: 获取锁的最大等待时间（秒），超时则抛出 TimeoutError
         lock_ttl_seconds: 锁的最大生存时间（秒），超时后其他进程可强制接管
         max_concurrent: 该资源允许同时持有的 permit 数（默认 1）
+        on_wait: 第一次没有拿到、开始等待时调用一次，用来说明在等什么
     """
 
     def __init__(
@@ -93,32 +94,35 @@ class ResourceLock:
         timeout_seconds: float = 600,
         lock_ttl_seconds: float = 1800,
         max_concurrent: int = 1,
+        on_wait: Optional[Callable[[], None]] = None,
     ):
         if int(max_concurrent) < 1:
             raise ValueError(f"max_concurrent 必须 >= 1，得到 {max_concurrent}")
 
-        self.db_path = Path(db_path).expanduser()
+        self.db_path = str(db_path) if db_engine.is_server(db_path) else Path(db_path).expanduser()
         self.resource_type = resource_type
         self.cooldown_seconds = cooldown_seconds
         self.timeout_seconds = timeout_seconds
         self.lock_ttl_seconds = lock_ttl_seconds
         self.max_concurrent = int(max_concurrent)
+        self.on_wait = on_wait
 
         self._pid = os.getpid()
         self._holder_token = uuid4().hex
+        if db_engine.is_server(self.db_path):
+            self._holder_token = f"{process.host_id()}|{self._holder_token}"
         self._slot_id: Optional[int] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._heartbeat_stop = threading.Event()
         self._acquired = False
+        self._silent_since: dict = {}
+        # 心跳中断太久、锁被别人接手后为 True，持有者应当尽快停下
+        self.lost = False
 
         self._ensure_tables()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """获取 SQLite 连接"""
-        conn = sqlite3.connect(str(self.db_path), timeout=_CONNECT_TIMEOUT_S)
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        return conn
+    def _get_connection(self):
+        return db_engine.connect(self.db_path, timeout=_CONNECT_TIMEOUT_S)
 
     def _ensure_tables(self):
         """确保锁表存在并完成旧 schema 迁移。"""
@@ -126,7 +130,7 @@ class ResourceLock:
         for attempt in range(5):
             conn = self._get_connection()
             try:
-                conn.execute("PRAGMA journal_mode=WAL")
+                db_engine.prepare_database(conn)
                 self._ensure_resource_lock_schema(conn)
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS resource_cooldowns (
@@ -136,7 +140,7 @@ class ResourceLock:
                 """)
                 conn.commit()
                 return
-            except sqlite3.OperationalError as e:
+            except db_engine.OperationalError as e:
                 last_error = e
                 if "locked" not in str(e).lower() or attempt == 4:
                     raise
@@ -146,17 +150,12 @@ class ResourceLock:
         if last_error:
             raise last_error
 
-    def _ensure_resource_lock_schema(self, conn: sqlite3.Connection) -> None:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='resource_locks'"
-        ).fetchone()
-        if row is None:
+    def _ensure_resource_lock_schema(self, conn) -> None:
+        if "resource_locks" not in db_engine.table_names(conn):
             self._create_resource_locks_table(conn)
             return
 
-        cols = {
-            col_row[1] for col_row in conn.execute("PRAGMA table_info(resource_locks)").fetchall()
-        }
+        cols = {column["name"] for column in db_engine.table_columns(conn, "resource_locks")}
         if {'slot_id', 'holder_token'}.issubset(cols):
             return
 
@@ -181,7 +180,7 @@ class ResourceLock:
         """)
         conn.execute(f"DROP TABLE {legacy_table}")
 
-    def _create_resource_locks_table(self, conn: sqlite3.Connection) -> None:
+    def _create_resource_locks_table(self, conn) -> None:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS resource_locks (
                 resource_type TEXT NOT NULL,
@@ -225,6 +224,8 @@ class ResourceLock:
                 self._register_global()
                 return True
 
+            if self.on_wait and poll_interval == _POLL_MIN_INTERVAL:
+                self.on_wait()
             time.sleep(poll_interval)
             poll_interval = min(poll_interval * 1.5, _POLL_MAX_INTERVAL)
 
@@ -240,16 +241,17 @@ class ResourceLock:
 
         conn = self._get_connection()
         try:
-            now = datetime.now()
+            now = db_engine.now(conn)
             cursor = conn.execute(
                 "DELETE FROM resource_locks WHERE resource_type = ? AND holder_token = ?",
                 (self.resource_type, self._holder_token)
             )
 
-            if cursor.rowcount:
+            if cursor.rowcount and self.cooldown_seconds > 0:
                 conn.execute("""
-                    INSERT OR REPLACE INTO resource_cooldowns (resource_type, last_completed_at)
+                    INSERT INTO resource_cooldowns (resource_type, last_completed_at)
                     VALUES (?, ?)
+                    ON CONFLICT(resource_type) DO UPDATE SET last_completed_at = excluded.last_completed_at
                 """, (self.resource_type, now.isoformat()))
 
             conn.commit()
@@ -275,7 +277,9 @@ class ResourceLock:
         """
         conn = self._get_connection()
         try:
-            now = datetime.now()
+            # 从查看到登记不能有别人插进来，否则两个进程会先后清理同一把死锁，都以为自己拿到了
+            conn.execute("BEGIN IMMEDIATE")
+            now = db_engine.now(conn)
 
             row = conn.execute(
                 "SELECT last_completed_at FROM resource_cooldowns WHERE resource_type = ?",
@@ -289,6 +293,7 @@ class ResourceLock:
                     logger.debug(
                         f"资源 '{self.resource_type}' 冷却中，剩余 {cooldown_remaining:.0f}s"
                     )
+                    conn.rollback()
                     return False
 
             own_row = conn.execute(
@@ -296,6 +301,7 @@ class ResourceLock:
                 (self.resource_type, self._holder_token)
             ).fetchone()
             if own_row:
+                conn.rollback()
                 self._slot_id = own_row['slot_id']
                 return True
 
@@ -310,9 +316,14 @@ class ResourceLock:
                 expires_at = datetime.fromisoformat(lock_row['expires_at'])
                 last_activity = datetime.fromisoformat(lock_row['last_activity_at'])
 
-                holder_alive = _is_pid_alive(holder_pid)
+                # 其他机器上的持有者查不到进程，只看它是否仍在定时更新
+                elsewhere = db_engine.owned_elsewhere(lock_row['holder_token'])
+                holder_alive = elsewhere or _is_pid_alive(holder_pid)
                 lock_expired = now > expires_at
                 heartbeat_timeout = (now - last_activity).total_seconds() > _HEARTBEAT_TIMEOUT
+                if elsewhere and not self._stays_silent(lock_row):
+                    occupied_slots.add(lock_row['slot_id'])
+                    continue
 
                 if not holder_alive:
                     logger.info(
@@ -334,8 +345,8 @@ class ResourceLock:
                     continue
 
                 conn.execute(
-                    "DELETE FROM resource_locks WHERE resource_type = ? AND slot_id = ?",
-                    (self.resource_type, lock_row['slot_id'])
+                    "DELETE FROM resource_locks WHERE resource_type = ? AND slot_id = ? AND holder_token = ?",
+                    (self.resource_type, lock_row['slot_id'], lock_row['holder_token'])
                 )
 
             if len(occupied_slots) >= self.max_concurrent:
@@ -377,10 +388,10 @@ class ResourceLock:
                     f"ttl={self.lock_ttl_seconds}s, cooldown={self.cooldown_seconds}s)"
                 )
                 return True
-            except sqlite3.IntegrityError:
+            except db_engine.IntegrityError:
                 conn.rollback()
                 return False
-        except sqlite3.OperationalError as e:
+        except db_engine.OperationalError as e:
             # A transient SQLite lock is a normal contention signal and can
             # participate in acquire() polling. Corruption, missing schema,
             # or malformed SQL must fail immediately instead of becoming a
@@ -403,6 +414,16 @@ class ResourceLock:
             raise
         finally:
             conn.close()
+
+    def _stays_silent(self, lock_row) -> bool:
+        """其他机器的持有者是否在一次心跳的时间里都没有动静。
+
+        数据库停机一段时间再恢复时，所有心跳看起来都已超时，要给仍在工作的机器留出报到的时间。
+        """
+        token, activity = lock_row['holder_token'], lock_row['last_activity_at']
+        if self._silent_since.get(token, (None,))[0] != activity:
+            self._silent_since[token] = (activity, time.monotonic())
+        return time.monotonic() - self._silent_since[token][1] > _HEARTBEAT_INTERVAL * 1.3
 
     def _start_heartbeat(self):
         """启动心跳守护线程"""
@@ -427,9 +448,9 @@ class ResourceLock:
             try:
                 conn = self._get_connection()
                 try:
-                    now = datetime.now()
+                    now = db_engine.now(conn)
                     new_expires = now + timedelta(seconds=self.lock_ttl_seconds)
-                    conn.execute("""
+                    updated = conn.execute("""
                         UPDATE resource_locks
                         SET last_activity_at = ?, expires_at = ?
                         WHERE resource_type = ? AND holder_token = ?
@@ -438,8 +459,12 @@ class ResourceLock:
                         new_expires.isoformat(),
                         self.resource_type,
                         self._holder_token,
-                    ))
+                    )).rowcount
                     conn.commit()
+                    if not updated and not self._heartbeat_stop.is_set():
+                        self.lost = True
+                        logger.error(f"资源锁 '{self.resource_type}' 已被别的进程接手")
+                        return
                 finally:
                     conn.close()
             except Exception as e:
@@ -465,25 +490,7 @@ class ResourceLock:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """
-    检查进程是否存活
-
-    使用 os.kill(pid, 0) 检测：
-    - 进程存在 → 不发送信号，返回 True
-    - 进程不存在 → 抛出 ProcessLookupError，返回 False
-    - 无权限 → 抛出 PermissionError，返回 True（进程存在但无权发信号）
-    """
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return process.is_alive(pid)
 
 
 @contextmanager
@@ -494,6 +501,7 @@ def resource_lock(
     timeout_seconds: float = 600,
     lock_ttl_seconds: float = 1800,
     max_concurrent: int = 1,
+    on_wait: Optional[Callable[[], None]] = None,
 ):
     """
     资源锁的便捷上下文管理器
@@ -509,6 +517,7 @@ def resource_lock(
         timeout_seconds=timeout_seconds,
         lock_ttl_seconds=lock_ttl_seconds,
         max_concurrent=max_concurrent,
+        on_wait=on_wait,
     )
     lock.acquire()
     try:

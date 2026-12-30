@@ -17,6 +17,7 @@ from ..models import (
     is_task_status_satisfied,
 )
 from ..utils.logger import setup_logger
+from ..utils.process import keep_awake
 from ..services.bilibili_support import build_bilibili_uploader, find_local_video_for_aid, resolve_video_file
 
 
@@ -526,9 +527,6 @@ def clean(ctx, video_id, clean_all, records, include_source, yes):
       # 清理所有视频的处理产物
       vat clean --all
     """
-    import shutil
-    from vat.utils.file_ops import delete_processed_files
-    
     config = get_config(ctx.obj.get('config_path'))
     logger = get_logger()
     db = Database(config.storage.database_path, output_base_dir=config.storage.output_dir)
@@ -570,20 +568,14 @@ def clean(ctx, video_id, clean_all, records, include_source, yes):
         click.echo("已取消")
         return
     
+    db.require_storage()
     total_deleted = 0
     for v in videos:
-        if v.output_dir:
-            output_dir = Path(v.output_dir)
-            if output_dir.exists():
-                if records and include_source:
-                    shutil.rmtree(output_dir)
-                    total_deleted += 1
-                else:
-                    deleted = delete_processed_files(output_dir)
-                    if deleted:
-                        total_deleted += len(deleted)
-                        if not records:
-                            click.echo(f"  {v.id[:12]}: 删除 {len(deleted)} 个文件")
+        db.require_storage()
+        deleted = db.storage.delete_video(v.id, include_source=records and include_source, source=v.source_url)
+        total_deleted += len(deleted)
+        if deleted and not records:
+            click.echo(f"  {v.id[:12]}: 删除 {len(deleted)} 个文件")
         
         if records:
             db.delete_video(v.id)
@@ -684,6 +676,7 @@ def process(ctx, video_id, process_all, playlist, stages, gpu, force, dry_run, c
     config = deepcopy(get_config(ctx.obj.get('config_path')))
     logger = get_logger()
     db = Database(config.storage.database_path, output_base_dir=config.storage.output_dir)
+    keep_awake()
     
     # 延时启动
     if delay_start and delay_start > 0:
@@ -1790,15 +1783,13 @@ def upload_video(ctx, video_id, upload_playlist_id, platform, season, dry_run):
             click.echo(f"  链接: https://www.bilibili.com/video/{result.bvid}")
             click.echo("=" * 50)
             
-            # 更新数据库（合并到现有 metadata）
-            video_obj = db.get_video(video_id)
-            updated_metadata = dict(video_obj.metadata) if video_obj and video_obj.metadata else {}
-            updated_metadata.update({
+            # 只写入本次投稿产生的字段
+            updated_metadata = {
                 'bilibili_bvid': result.bvid,
                 'bilibili_aid': result.aid or 0,
                 'bilibili_url': f"https://www.bilibili.com/video/{result.bvid}",
                 'uploaded_at': datetime.now().isoformat(),
-            })
+            }
             
             # 添加到合集（尝试一次，不阻塞重试）
             season_added = False
@@ -1819,7 +1810,7 @@ def upload_video(ctx, video_id, upload_playlist_id, platform, season, dry_run):
                     click.echo(f"⚠ 上传响应中无 AV号，请稍后运行 vat upload sync", err=True)
                 updated_metadata['bilibili_season_added'] = season_added
             
-            db.update_video(video_id, metadata=updated_metadata)
+            db.patch_metadata(video_id, updated_metadata)
         else:
             click.echo(f"✗ 上传失败: {result.error}", err=True)
     else:
@@ -2225,14 +2216,12 @@ def upload_sync_db(ctx, season, playlist, dry_run):
                 if detail:
                     bvid = detail.get('bvid', '')
             
-            meta['bilibili_aid'] = aid
+            changes = {'bilibili_aid': aid, 'bilibili_target_season_id': season, 'bilibili_season_added': True}
             if bvid:
-                meta['bilibili_bvid'] = bvid
-                meta['bilibili_url'] = f"https://www.bilibili.com/video/{bvid}"
-            meta['bilibili_target_season_id'] = season
-            meta['bilibili_season_added'] = True
+                changes['bilibili_bvid'] = bvid
+                changes['bilibili_url'] = f"https://www.bilibili.com/video/{bvid}"
             
-            db.update_video(v.id, metadata=meta)
+            db.patch_metadata(v.id, changes)
             updated += 1
         
         click.echo(f"\n✓ 已更新 {updated} 个视频的数据库记录")
@@ -2592,42 +2581,18 @@ def bilibili_fix(ctx, aid, video_path, margin, mask_text, dry_run, yes):
 
 def _get_previous_violation_ranges(db, aid: int) -> List[tuple]:
     """从 DB 中查找该 aid 对应视频的历史已 mask violation_ranges"""
-    import sqlite3, json
-    conn = sqlite3.connect(str(db.db_path))
-    c = conn.cursor()
-    c.execute("SELECT metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
-    rows = c.fetchall()
-    conn.close()
-    
-    for (meta_str,) in rows:
-        if not meta_str:
-            continue
-        meta = json.loads(meta_str)
-        if meta.get('bilibili_aid') == aid or str(meta.get('bilibili_aid')) == str(aid):
-            ranges = meta.get('bilibili_violation_ranges', [])
-            return [tuple(r) for r in ranges]
-    return []
+    from ..services.bilibili_workflows import find_video_by_aid
+    _, metadata = find_video_by_aid(db, aid)
+    return [tuple(r) for r in metadata.get('bilibili_violation_ranges', [])]
 
 
 def _save_violation_ranges(db, aid: int, ranges: List[tuple]):
     """将已 mask 的 violation_ranges 保存到 DB 中对应视频的 metadata"""
-    import sqlite3, json
-    _logger = get_logger()
-    conn = sqlite3.connect(str(db.db_path))
-    c = conn.cursor()
-    c.execute("SELECT id, metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
-    rows = c.fetchall()
-    
-    for vid, meta_str in rows:
-        if not meta_str:
-            continue
-        meta = json.loads(meta_str)
-        if meta.get('bilibili_aid') == aid or str(meta.get('bilibili_aid')) == str(aid):
-            meta['bilibili_violation_ranges'] = [list(r) for r in ranges]
-            db.update_video(vid, metadata=meta)
-            _logger.info(f"已保存 violation_ranges 到视频 {vid}: {len(ranges)} 段")
-            break
-    conn.close()
+    from ..services.bilibili_workflows import find_video_by_aid
+    video_id, _ = find_video_by_aid(db, aid)
+    if video_id:
+        db.patch_metadata(video_id, {'bilibili_violation_ranges': [list(r) for r in ranges]})
+        get_logger().info(f"已保存 violation_ranges 到视频 {video_id}: {len(ranges)} 段")
 
 
 @upload.command('playlist')

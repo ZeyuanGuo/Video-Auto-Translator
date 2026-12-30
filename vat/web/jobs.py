@@ -4,10 +4,8 @@ Web 任务持久化
 任务通过子进程执行 CLI 命令，与 Web UI 完全解耦
 """
 import os
-import signal
-import subprocess
 import json
-import sqlite3
+import subprocess
 import sys
 from typing import Optional, List, Dict
 from dataclasses import dataclass
@@ -16,10 +14,13 @@ from enum import Enum
 from pathlib import Path
 from contextlib import contextmanager
 
+from vat import db_engine
+from vat.utils import process as processes
 from vat.utils.logger import setup_logger
 from vat.models import DEFAULT_STAGE_SEQUENCE, expand_stage_group
 from vat.models import is_task_status_satisfied
-from vat.database import _process_identity
+from vat.database import Database, _process_identity
+from vat.storage import Storage
 
 logger = setup_logger("web.jobs")
 RESULT_JSON_MARKER = "[RESULT_JSON]"
@@ -81,6 +82,7 @@ class WebJob:
     task_type: str = 'process'       # 'process' | tools 任务类型
     task_params: Optional[Dict] = None  # tools 任务的额外参数
     cancel_requested: bool = False
+    owner: Optional[str] = None  # 任务所在机器，只在几台机器共用数据库时记录
     
     @property
     def is_tools_task(self) -> bool:
@@ -113,6 +115,13 @@ class WebJob:
         return d
 
 
+def job_log_dir(storage_config) -> Path:
+    """任务日志目录。几台机器共用数据库时放在共用的存储上，每台机器都能查看。"""
+    if db_engine.is_server(storage_config.database_path):
+        return Storage.at(storage_config.output_dir).job_logs_dir
+    return Path(storage_config.database_path).parent / "job_logs"
+
+
 class JobManager:
     """
     任务管理器
@@ -125,8 +134,20 @@ class JobManager:
         self.db_path = db_path
         self.log_dir = Path(log_dir)
         self.config_path = config_path
+        self._logs_are_shared = self.log_dir == Storage(str(self.log_dir.parent)).job_logs_dir
+        self.create_tables(db_path)
+
+    def _prepare_log_dir(self) -> None:
+        """日志放在共用的存储上时，先确认存储已连接，不在空的挂载点里建目录。"""
+        if self._logs_are_shared:
+            Database(self.db_path, output_base_dir=str(self.log_dir.parent)).require_storage()
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self._init_table()
+
+    def _log_here(self, recorded: Optional[str]) -> Optional[str]:
+        """数据库里记的日志路径，换算成在这台机器上的路径：各机器的挂载位置可以不同。"""
+        if recorded and self._logs_are_shared and Path(recorded).parent.name == self.log_dir.name:
+            return str(self.log_dir / Path(recorded).name)
+        return recorded
 
     @staticmethod
     def _canonicalize_process_steps(steps: Optional[List[str]]) -> List[str]:
@@ -141,12 +162,14 @@ class JobManager:
         order = {step.value: idx for idx, step in enumerate(DEFAULT_STAGE_SEQUENCE)}
         return sorted(expanded, key=order.__getitem__)
     
-    @contextmanager
     def _get_connection(self):
         """获取数据库连接（上下文管理器，确保连接关闭）"""
-        conn = sqlite3.connect(self.db_path, timeout=120)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=120000")
+        return self._open(self.db_path)
+
+    @staticmethod
+    @contextmanager
+    def _open(db_path: str):
+        conn = db_engine.connect(db_path)
         try:
             yield conn
             conn.commit()
@@ -156,12 +179,12 @@ class JobManager:
         finally:
             conn.close()
     
-    def _init_table(self):
+    @classmethod
+    def create_tables(cls, db_path: str) -> None:
         """初始化 web_jobs 表"""
-        with self._get_connection() as conn:
+        with cls._open(db_path) as conn:
             cursor = conn.cursor()
-            # WAL 模式：持久化设置，只需设置一次
-            conn.execute("PRAGMA journal_mode=WAL")
+            db_engine.prepare_database(conn)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS web_jobs (
                     job_id TEXT PRIMARY KEY,
@@ -181,18 +204,24 @@ class JobManager:
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_job_status ON web_jobs(status)")
             # 增量迁移：添加新列（已有则忽略）
-            for col_sql in [
-                "ALTER TABLE web_jobs ADD COLUMN upload_cron TEXT",
-                "ALTER TABLE web_jobs ADD COLUMN concurrency INTEGER DEFAULT 1",
-                "ALTER TABLE web_jobs ADD COLUMN fail_fast INTEGER DEFAULT 0",
-                "ALTER TABLE web_jobs ADD COLUMN task_type TEXT DEFAULT 'process'",
-                "ALTER TABLE web_jobs ADD COLUMN task_params TEXT DEFAULT '{}'",
-                "ALTER TABLE web_jobs ADD COLUMN cancel_requested INTEGER DEFAULT 0",
-            ]:
+            existing = {column["name"] for column in db_engine.table_columns(conn, "web_jobs")}
+            for name, definition in {
+                "upload_cron": "TEXT",
+                "concurrency": "INTEGER DEFAULT 1",
+                "fail_fast": "INTEGER DEFAULT 0",
+                "task_type": "TEXT DEFAULT 'process'",
+                "task_params": "TEXT DEFAULT '{}'",
+                "cancel_requested": "INTEGER DEFAULT 0",
+                # 几台机器共用数据库时，记录任务运行在哪台机器上
+                "owner": "TEXT",
+            }.items():
+                if name in existing:
+                    continue
                 try:
-                    cursor.execute(col_sql)
-                except Exception:
-                    pass  # 列已存在
+                    cursor.execute(f"ALTER TABLE web_jobs ADD COLUMN {name} {definition}")
+                except db_engine.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():  # 另一个进程刚刚加过
+                        raise
     
     def submit_job(
         self,
@@ -237,6 +266,8 @@ class JobManager:
             video_ids = list(dict.fromkeys(video_ids))
             steps = self._canonicalize_process_steps(steps)
             self._refresh_stale_running_jobs()
+            # 直接用命令行启动、已经崩溃的任务不属于任何 Job，不清理会一直挡住这个视频
+            Database(self.db_path).recover_stale_running_tasks()
 
         # 统一：将 process 特有参数合并到 task_params
         merged_params = dict(task_params or {})
@@ -262,9 +293,7 @@ class JobManager:
                        WHERE task_type = 'process' AND status IN ('pending', 'running')"""
                 ).fetchall()
                 conflicts = set()
-                task_table = cursor.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
-                ).fetchone()
+                task_table = "tasks" in db_engine.table_names(conn)
                 for row in rows:
                     overlap = set(video_ids) & set(json.loads(row['video_ids']))
                     if (task_table and row['status'] == JobStatus.RUNNING.value
@@ -282,7 +311,7 @@ class JobManager:
                                            PARTITION BY video_id, step ORDER BY id DESC
                                        ) AS rn
                                 FROM tasks WHERE video_id IN ({placeholders})
-                            ) WHERE rn = 1 AND status = 'running'""",
+                            ) AS latest WHERE rn = 1 AND status = 'running'""",
                         video_ids,
                     ).fetchall()
                     conflicts.update(row['video_id'] for row in active_tasks)
@@ -402,30 +431,32 @@ class JobManager:
         logger.info(f"启动命令: {' '.join(cmd)}")
         
         # 打开日志文件
-        log_fd = open(log_file, "w", buffering=1)  # 行缓冲
+        self._prepare_log_dir()
+        log_fd = open(log_file, "w", buffering=1, encoding="utf-8")  # 行缓冲
         process = None
         try:
             # 启动子进程（PYTHONUNBUFFERED=1 确保日志实时写入文件，不被缓冲）
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONUTF8"] = "1"  # Windows 默认编码写不出部分中文和日文
             
-            process = subprocess.Popen(
+            process = processes.spawn_background(
                 cmd,
                 stdout=log_fd,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,  # 独立进程组，不受父进程影响
                 cwd=str(Path(__file__).parent.parent.parent),  # VAT 项目根目录
                 env=env,
             )
+            db_engine.report_child(self.db_path, process.pid)
+            owner = db_engine.owner_marker(self.db_path, process.pid)
             
             # 更新数据库
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     UPDATE web_jobs 
-                    SET status = ?, pid = ?, started_at = ?
+                    SET status = ?, pid = ?, owner = ?, started_at = ?
                     WHERE job_id = ?
-                """, (JobStatus.RUNNING.value, process.pid, datetime.now(), job_id))
+                """, (JobStatus.RUNNING.value, process.pid, owner, datetime.now(), job_id))
         except Exception:
             if process is not None:
                 self._terminate_process_group(process.pid)
@@ -437,11 +468,9 @@ class JobManager:
 
     def _terminate_process_group(self, pid: int) -> None:
         """终止任务进程组；用于启动失败后的兜底清理。"""
-        try:
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
-            logger.warning(f"任务启动未完成，已终止遗留子进程组: pid={pid}, pgid={pgid}")
-        except ProcessLookupError:
+        if processes.terminate_tree(pid):
+            logger.warning(f"任务启动未完成，已终止遗留子进程组: pid={pid}")
+        else:
             logger.warning(f"任务启动清理时未找到进程: pid={pid}")
     
     @staticmethod
@@ -689,10 +718,11 @@ class JobManager:
         if not job or job.status != JobStatus.RUNNING or not job.pid:
             return False
 
-        try:
-            pgid = os.getpgid(job.pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
+        if db_engine.owned_elsewhere(job.owner):
+            stopping = db_engine.stop_remote_owner(self.db_path, job.owner, job.pid)
+        else:
+            stopping = processes.terminate_tree(job.pid)
+        if not stopping:
             # 进程已在退出/已退出，刷新状态后再决定能否视作取消完成。
             self.update_job_status(job_id)
             return False
@@ -705,7 +735,7 @@ class JobManager:
                 WHERE job_id = ?
             """, (job_id,))
 
-        logger.info(f"已发送取消请求: {job_id}, PID: {job.pid}, PGID: {pgid}")
+        logger.info(f"已发送取消请求: {job_id}, PID: {job.pid}")
         return True
 
     def _mark_job_cancelled(self, job_id: str, pid: int) -> bool:
@@ -722,26 +752,16 @@ class JobManager:
         return True
 
     def _is_process_alive(self, pid: int) -> bool:
-        """检查进程是否仍在运行；僵尸进程视为已结束。"""
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # 进程存在但当前进程无权限发送信号。
-            return True
-        try:
-            with open(f"/proc/{pid}/status", "r") as f:
-                status_content = f.read()
-                if "State:\tZ" in status_content:
-                    try:
-                        os.waitpid(pid, os.WNOHANG)
-                    except ChildProcessError:
-                        pass
-                    return False
-        except FileNotFoundError:
-            return False
-        return True
+        """检查本机进程是否仍在运行；僵尸进程视为已结束。"""
+        return processes.is_alive(pid)
+
+    def _is_owner_alive(self, pid: int, owner: Optional[str]) -> bool:
+        """检查任务进程是否仍在运行，任务可能在另一台机器上。"""
+        if db_engine.owned_elsewhere(owner):
+            return db_engine.remote_owner_alive(self.db_path, owner, pid)
+        # 进程号可能已被系统分给别的程序；旧记录没有启动标记，只能按进程号判断
+        same_process = not owner or _process_identity(pid) == owner.rpartition("|")[2]
+        return same_process and self._is_process_alive(pid)
     
     def _parse_progress_from_log(self, log_file: str) -> float:
         """从日志中解析实时进度
@@ -753,7 +773,7 @@ class JobManager:
             return 0.0
         
         try:
-            log_content = Path(log_file).read_text()
+            log_content = Path(log_file).read_text(encoding="utf-8", errors="replace")
             lines = log_content.strip().split("\n")
             
             import re
@@ -795,7 +815,7 @@ class JobManager:
                 )
             return
 
-        if self._is_process_alive(job.pid):
+        if self._is_owner_alive(job.pid, job.owner):
             # 进程仍在运行，更新实时进度
             progress = self._parse_progress_from_log(job.log_file)
             if progress > job.progress:
@@ -806,6 +826,9 @@ class JobManager:
                     """, (progress, job_id, JobStatus.RUNNING.value))
             return
         
+        if job.is_tools_task and self._logs_are_shared and not self.log_dir.is_dir():
+            return  # 结果写在日志里，存储恢复连接后再判断
+
         # tools 任务没有 tasks 表记录，无需清理孤儿 task
         if not job.is_tools_task:
             self._cleanup_orphaned_running_tasks(job)
@@ -850,7 +873,7 @@ class JobManager:
                                    ROW_NUMBER() OVER (PARTITION BY step ORDER BY id DESC) as rn
                             FROM tasks
                             WHERE video_id = ? AND step IN ({placeholders})
-                        ) WHERE rn = 1 AND status = 'running'
+                        ) AS latest WHERE rn = 1 AND status = 'running'
                     """, [vid] + requested_steps)
                     
                     orphaned = cursor.fetchall()
@@ -862,9 +885,12 @@ class JobManager:
                         # stale-task recovery instead of guessing.
                         if not owner_pid or not row["owner_started_at"]:
                             continue
-                        if (owner_pid and row["owner_started_at"] and
-                                _process_identity(owner_pid) == str(row["owner_started_at"]) and
-                                self._is_process_alive(owner_pid)):
+                        marker = str(row["owner_started_at"])
+                        if db_engine.owned_elsewhere(marker):
+                            if db_engine.remote_owner_alive(self.db_path, marker, owner_pid):
+                                continue
+                        elif (_process_identity(owner_pid) == marker.rpartition("|")[2]
+                                and self._is_process_alive(owner_pid)):
                             continue
                         cursor.execute("""
                             UPDATE tasks SET status = 'failed', completed_at = ?,
@@ -1001,7 +1027,7 @@ class JobManager:
             return JobStatus.FAILED, "日志文件不存在", 0.0
         
         try:
-            log_content = Path(job.log_file).read_text()
+            log_content = Path(job.log_file).read_text(encoding="utf-8", errors="replace")
             lines = log_content.strip().split("\n")
             
             # 从后往前搜索结果标记
@@ -1039,8 +1065,9 @@ class JobManager:
     def _refresh_stale_running_jobs(self) -> None:
         """在读取活动 job 视图前收敛死亡 running 与卡住 pending。"""
         with self._get_connection() as conn:
+            now = db_engine.now(conn)
             rows = conn.execute(
-                """SELECT job_id, pid, status, created_at FROM web_jobs
+                """SELECT job_id, pid, owner, status, created_at FROM web_jobs
                    WHERE status IN (?, ?)""",
                 (JobStatus.RUNNING.value, JobStatus.PENDING.value),
             ).fetchall()
@@ -1048,14 +1075,14 @@ class JobManager:
         for row in rows:
             if row["status"] == JobStatus.RUNNING.value:
                 pid = row["pid"]
-                if not pid or not self._is_process_alive(pid):
+                if not pid or not self._is_owner_alive(pid, row["owner"]):
                     self.update_job_status(row["job_id"])
                 continue
 
             created_raw = row["created_at"]
             try:
                 created_at = datetime.fromisoformat(str(created_raw))
-                pending_age = (datetime.now() - created_at).total_seconds()
+                pending_age = (now - created_at).total_seconds()
             except (TypeError, ValueError):
                 pending_age = self.PENDING_LAUNCH_TIMEOUT_SECONDS + 1
             if pending_age >= self.PENDING_LAUNCH_TIMEOUT_SECONDS:
@@ -1221,7 +1248,7 @@ class JobManager:
                        ROW_NUMBER() OVER (PARTITION BY step ORDER BY id DESC) as rn
                 FROM tasks
                 WHERE video_id = ? AND step IN ({placeholders})
-            ) WHERE rn = 1 AND status IN ('completed', 'skipped')
+            ) AS latest WHERE rn = 1 AND status IN ('completed', 'skipped')
         """, [video_id] + list(steps))
         row = cursor.fetchone()
         return row['completed_count'] >= len(steps)
@@ -1251,9 +1278,9 @@ class JobManager:
                        ROW_NUMBER() OVER (PARTITION BY video_id, step ORDER BY id DESC) as rn
                 FROM tasks
                 WHERE video_id IN ({vid_ph}) AND step IN ({step_ph})
-            ) WHERE rn = 1 AND status IN ('completed', 'skipped')
+            ) AS latest WHERE rn = 1 AND status IN ('completed', 'skipped')
             GROUP BY video_id
-            HAVING completed_count >= ?
+            HAVING COUNT(*) >= ?
         """, list(video_ids) + list(steps) + [num_steps])
         
         return {row['video_id'] for row in cursor.fetchall()}
@@ -1269,7 +1296,7 @@ class JobManager:
             return []
         
         try:
-            with open(log_path, "r") as f:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
                 return [line.rstrip() for line in lines[-tail_lines:]]
         except Exception as e:
@@ -1286,7 +1313,7 @@ class JobManager:
             return None
 
         try:
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 for raw_line in reversed(f.readlines()):
                     line = raw_line.strip()
                     if not line.startswith(RESULT_JSON_MARKER):
@@ -1370,7 +1397,7 @@ class JobManager:
             force=bool(row['force']),
             status=JobStatus(row['status']),
             pid=row['pid'],
-            log_file=row['log_file'],
+            log_file=self._log_here(row['log_file']),
             progress=row['progress'] or 0.0,
             error=row['error'],
             created_at=datetime.fromisoformat(row['created_at']) if row['created_at'] else None,
@@ -1382,4 +1409,5 @@ class JobManager:
             task_type=task_type,
             task_params=task_params,
             cancel_requested=cancel_requested,
+            owner=row['owner'],
         )

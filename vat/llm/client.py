@@ -13,6 +13,7 @@ from urllib.parse import urlparse, urlunparse
 import google.auth
 import httpx
 import openai
+import re
 import requests
 from google.auth import metrics
 from google.auth.transport.requests import Request as GoogleAuthRequest
@@ -21,7 +22,7 @@ from openai import OpenAI
 from tenacity import (
     RetryCallState,
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_random_exponential,
 )
@@ -659,6 +660,9 @@ def get_or_create_client(api_key: str = "", base_url: str = "", proxy: str = "")
     return _client_registry[registry_key]
 
 
+_THINKING_SWITCH_HOSTS = ("ark.cn-beijing.volces.com", "open.bigmodel.cn", "api.deepseek.com")
+
+
 def before_sleep_log(retry_state: RetryCallState) -> None:
     exc = retry_state.outcome.exception()
     status_code = _llm_error_status_code(exc) if exc else None
@@ -670,14 +674,18 @@ def before_sleep_log(retry_state: RetryCallState) -> None:
     )
 
 
+def _is_worth_retrying(exc: BaseException) -> bool:
+    """等一会儿可能就好的错误才重试。余额不足有的服务也返回 429，再等也不会好。"""
+    if isinstance(exc, openai.RateLimitError):
+        return not re.search(r"insufficient|余额不足|欠费|无可用资源包", str(exc), re.IGNORECASE)
+    return isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError))
+
+
 @memoize(get_llm_cache, expire=3600, typed=True)
 @retry(
     stop=stop_after_attempt(10),
     wait=wait_random_exponential(multiplier=1, min=5, max=60),
-    retry=retry_if_exception_type(
-        (openai.RateLimitError, openai.APIConnectionError,
-         openai.APITimeoutError, openai.InternalServerError)
-    ),
+    retry=retry_if_exception(_is_worth_retrying),
     before_sleep=before_sleep_log,
 )
 def call_llm(
@@ -720,11 +728,11 @@ def call_llm(
         client = get_or_create_client(api_key, base_url, proxy)
     # logger.trace(f"Calling LLM API: {model}, {messages}, {temperature}, {kwargs}")
 
-        # 火山引擎方舟：自动关闭 thinking 模式
+        # 火山引擎方舟、智谱、DeepSeek：自动关闭 thinking 模式（三家参数写法相同）
         # kimi-k2.5 默认走 thinking 路径（34s/call），关闭后降至 0.7s/call
         # 实验验证 thinking 对翻译/ASR纠错无帮助，仅增加延迟
         effective_base_url = base_url or os.getenv("OPENAI_BASE_URL", "")
-        if "ark.cn-beijing.volces.com" in effective_base_url:
+        if any(host in effective_base_url for host in _THINKING_SWITCH_HOSTS):
             kwargs.setdefault("extra_body", {})
             kwargs["extra_body"].setdefault("thinking", {"type": "disabled"})
 

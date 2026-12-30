@@ -11,7 +11,7 @@ from typing import Optional
 import click
 
 from ..embedder.async_embedder import init_global_queue, get_global_queue
-from ..config import Config
+from ..config import load_config
 
 
 @click.group()
@@ -25,8 +25,8 @@ def embed_service():
     '--config',
     '-c',
     type=click.Path(exists=True),
-    default='config/default.yaml',
-    help='配置文件路径'
+    default=None,
+    help='配置文件路径（默认 config/config.yaml）'
 )
 @click.option(
     '--persist-file',
@@ -38,15 +38,15 @@ def start(config: str, persist_file: str):
     """启动异步嵌字服务"""
     click.echo("正在启动异步嵌字服务...")
     
-    # 加载配置
-    cfg = Config.from_yaml(config)
+    # 未指定时与其他命令一致：config/config.yaml 优先
+    cfg = load_config(config)
     
     # 初始化队列
     queue = init_global_queue(
         gpu_devices=cfg.concurrency.gpu_devices,
         max_concurrent_per_gpu=cfg.concurrency.max_concurrent_per_gpu,
         persist_file=Path(persist_file).expanduser(),
-        database_path=Path(cfg.storage.database_path).expanduser(),
+        database_path=cfg.storage.database_path,
         output_base_dir=Path(cfg.storage.output_dir).expanduser(),
     )
     
@@ -98,8 +98,8 @@ async def _run_service(queue):
     '--config',
     '-c',
     type=click.Path(exists=True),
-    default='config/default.yaml',
-    help='配置文件路径'
+    default=None,
+    help='配置文件路径（默认 config/config.yaml）'
 )
 def status(config: str):
     """查看服务状态"""

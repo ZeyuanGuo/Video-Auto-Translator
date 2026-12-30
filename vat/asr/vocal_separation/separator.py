@@ -350,7 +350,10 @@ class VocalSeparator:
             
             vocals_filename = f"{audio_path.stem}_vocals.wav"
             vocals_path = output_dir / vocals_filename
-            sf.write(str(vocals_path), vocals, sr, subtype='PCM_16')
+            # 写完再改名，中途停止不会留下半截文件被下次直接使用
+            partial = vocals_path.with_name(f".{vocals_filename}")
+            sf.write(str(partial), vocals, sr, subtype='PCM_16')
+            os.replace(partial, vocals_path)
             logger.info(f"人声已保存: {vocals_path}")
             
             # 保存伴奏（可选）

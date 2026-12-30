@@ -718,3 +718,10 @@ def test_run_whisper_check_marks_oom_on_transcription_failure(monkeypatch, tmp_p
 
     assert payload["ok"] is False
     assert payload["transcription"]["oom"] is True
+
+
+def test_keys_are_not_sent_anywhere_when_no_address_is_configured(monkeypatch):
+    monkeypatch.setattr(service, "_get_target_secret", lambda _stage, name: "" if name == "base_url" else "sk-secret")
+    monkeypatch.setattr(service, "_network_request", lambda *_args, **_kwargs: pytest.fail("不应该发出请求"))
+    result = service.run_network_connectivity_test("translate")
+    assert not result["ok"] and "接口地址" in result["error"]["message"]

@@ -1128,7 +1128,7 @@ class PlaylistService:
         def translate_video_info():
             try:
                 from vat.config import load_config
-                config = load_config()
+                config = self._config or load_config()
                 
                 stage_available = getattr(config, "is_stage_llm_available", None)
                 is_available = (
@@ -1565,19 +1565,15 @@ class PlaylistService:
         result = {"deleted_videos": 0}
         
         if delete_videos:
-            from pathlib import Path
-            from vat.utils.file_ops import delete_processed_files
-            
+            self.db.require_storage()
             # 获取 Playlist 关联的所有视频
             videos = self.get_playlist_videos(playlist_id)
             deleted_count = 0
             for video in videos:
                 try:
                     # 删除处理产物文件（保留原始下载文件）
-                    if video.output_dir:
-                        output_dir = Path(video.output_dir)
-                        if output_dir.exists():
-                            delete_processed_files(output_dir)
+                    self.db.require_storage()
+                    self.db.storage.delete_video(video.id)
                     # 删除数据库记录
                     self.db.delete_video(video.id)
                     deleted_count += 1

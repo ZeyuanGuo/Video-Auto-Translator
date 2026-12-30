@@ -13,7 +13,7 @@
 | 文件/目录 | 职责 |
 |-----------|------|
 | `app.py` | FastAPI 应用入口：路由注册、模板引擎、全局异常处理、页面路由 |
-| `jobs.py` | 任务管理器 `JobManager`：子进程调度、状态追踪、日志解析、SQLite 持久化 |
+| `jobs.py` | 任务管理器 `JobManager`：子进程调度、状态追踪、日志解析、数据库持久化 |
 | `deps.py` | 依赖注入（Database 单例） |
 | `routes/` | API 路由模块（按功能拆分） |
 | `templates/` | Jinja2 HTML 模板 |
@@ -82,7 +82,7 @@ FastAPI (app.py)
 ### 设计原则
 
 - **子进程解耦**：所有处理任务通过 `subprocess.Popen` 执行 CLI 命令，WebUI 不直接调用处理模块
-- **SQLite 持久化**：任务记录存储在独立的 `web_jobs.db`，Web 服务重启后可恢复状态
+- **数据库持久化**：任务记录存储在主数据库的 `web_jobs` 表，Web 服务重启后可恢复状态
 - **孤儿检测**：启动时检查 RUNNING 状态但 PID 已不存在的任务，标记为 FAILED
 
 ### 任务类型

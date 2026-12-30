@@ -48,9 +48,9 @@
 │                                                   │
 │  ┌──────────────────────────────────────────┐    │
 │  │  for each playlist in target_playlists:  │    │
-│  │    1. sync_playlist() → 获取新视频列表    │    │
-│  │    2. 过滤: 排除已有 pending/running task │    │
-│  │    3. 过滤: 排除 unavailable 视频         │    │
+│  │    1. sync_playlist() → 同步并计算高水位候选│    │
+│  │    2. 过滤: 排除已有 pending/running task  │    │
+│  │    3. 过滤: 排除 unavailable/受限视频     │    │
 │  │    4. 提交 process job (全流程+上传)      │    │
 │  │    5. 记录 watch 状态到数据库             │    │
 │  └──────────────────────────────────────────┘    │
@@ -121,6 +121,10 @@ watch:
   
   # 提交任务时的默认并发数
   default_concurrency: 1
+
+  # 默认只发现新视频，不逐条调用 YouTube mweb/PO token 获取 upload_date。
+  # 需要补全日期时，使用独立 refresh 或显式打开此项。
+  fetch_upload_dates: false
 ```
 
 ### 3.4 资源协调锁
@@ -151,7 +155,7 @@ CREATE TABLE resource_locks (
 
 | 资源类型 | 最大并发 | 最小间隔 | 锁超时 |
 |----------|----------|----------|--------|
-| `youtube_download` | 配置项 `concurrency.max_concurrent_downloads`（默认 1） | 配置项 `downloader.youtube.download_delay` | 30 分钟 |
+| `youtube_download` | 配置项 `concurrency.max_concurrent_downloads`（默认 1） | 配置项 `downloader.youtube.download_delay` | 6 小时（直播占用 lane 时允许排队） |
 | `bilibili_upload` | 配置项 `concurrency.max_concurrent_uploads`（默认 1） | 配置项 `uploader.bilibili.upload_interval` | 60 分钟 |
 
 **获取锁流程**:
@@ -270,8 +274,10 @@ def _get_retry_candidates(self, video_ids: List[str]) -> List[str]:
 
 #### 3.5.3 Watch 进程自身的错误恢复
 
-- **sync_playlist 失败**（网络/YouTube API）: 记录错误到 `watch_rounds`，跳过本轮，下一轮正常继续
+- **sync_playlist 失败**（网络/YouTube API）: 每个 playlist 每轮只记录一条错误到 `watch_rounds`，继续检查其它 playlist，下一轮正常重试
+- **Playlist 网络请求**: 单请求 30 秒 socket timeout、有限 yt-dlp 重试；按配置轮换候选出口，全部失败后尝试一次显式直连。`None`、缺失 playlist id/entries、initial data 告警且条目为空均不能当作空列表同步成功；告警后确实取得非空条目仍可正常继续。这是每请求超时，不是完整分页同步的总时长上限。
 - **JobManager 提交失败**: 同上，记录错误，下一轮重试
+- **SIGTERM/SIGHUP**: 请求停止；当前同步返回后不再启动其它 playlist 或提交新处理 Job，session 在 `finally` 中结束并恢复原信号处理器。已经提交的独立处理 Job 不被停止；同步中的阻塞网络请求仍需等待其请求超时或返回。
 - **Watch 进程崩溃**: WebUI 可通过 PID 检测感知，提示用户重启
 - **数据库锁定（SQLite busy）**: 现有的 `_retry_on_locked` 机制覆盖
 
@@ -282,6 +288,7 @@ Watch 每轮同步后，在提交处理任务前需过滤掉：
 1. **已有 pending/running task 的视频** — 避免重复提交
 2. **已完成全流程的视频** — 除非 `--force`
 3. **标记为 unavailable 的视频** — YouTube 已删除/私有化的视频
+4. **明确受限的视频** — `subscriber_only`、`premium_only`、`private` 或会员限定标题
 
 过滤逻辑：
 
@@ -504,7 +511,7 @@ Watch 发现新视频后的任务提交方式：
 
 ## 7. 实现记录
 
-### 已完成（v1.0 实现）
+### 已完成（v1.0 基础实现）
 
 | Phase | 内容 | 状态 |
 |-------|------|------|
@@ -513,6 +520,17 @@ Watch 发现新视频后的任务提交方式：
 | Phase 3 | WebUI Watch Tab + API + Playlist 快捷入口 | ✅ 15/15 API 测试通过 |
 | Phase 4 | 文档更新 | ✅ 完成 |
 
+基础实现通过单元/API 测试不等于无人值守生产门禁通过。当前增量修复还包括：
+
+- 按实际 `stages` 过滤 Watch 候选，`skipped` 视为满足状态；
+- `fetch_upload_dates=false` 默认关闭逐条 PO token 日期请求；
+- Watch session 创建使用 SQLite `BEGIN IMMEDIATE` 重查重叠 Playlist；
+- Watch/JobManager 回收死亡的 pending/running job，避免 stale 视频永久阻塞；
+- YouTube 媒体 403/page-reload/SABR 触发已验证的自适应 client fallback，并先轮换候选出口；
+- 上传模板在所有上传/更新入口拒绝缺失翻译字段和未解析占位符。
+
+Fubuki 持续监控仍需至少一次新直播真实 Watch 集成验证后才能标记为无人值守 ready。
+
 ### 实现与设计的差异
 
 1. **资源锁使用独立 SQLite 文件**：`resource_lock.py` 使用独立的 `resource_locks.db`（与主数据库同目录），而非共用主 DB。这样即使不通过 `Database` 类的场景也能使用锁。
@@ -520,7 +538,9 @@ Watch 发现新视频后的任务提交方式：
 3. **watch_rounds 表增加 `retry_video_ids` 列**：记录每轮中哪些视频是重试候选，方便 WebUI 展示和调试。
 4. **锁下沉到下载器/上传器内部**：最终实现没有把锁留在 `VideoProcessor` 外层，而是放进 `YouTubeDownloader` / `BilibiliUploader` 的真实传输方法中。这样 `vat process`、`vat upload video`、违规修复替换视频等路径共享同一把锁，避免入口级遗漏。
 5. **Watch 通过 JobManager 提交 process job**：`WatchService` 通过 `JobManager.submit_job(task_type='process')` 提交处理任务，而非直接 `subprocess.Popen`。这样 watch 提交的处理任务在 `web_jobs` 表有正式记录，WebUI 可见、可追踪、可取消。Watch 只做轻量编排（sync → filter → submit），不干涉处理流程内部。WebUI 通过 `JobManager` 提交 `watch` tools 任务来启动 watch 进程本身。
-6. **视频候选范围修复**：`_get_processable_videos` 只接收 sync 报告的新增视频 ID，不再扫描全量 playlist（旧实现导致首次 watch 提交数千视频）。retry 范围限定为本 session 提交过的视频，防止历史失败被大规模重试。额外增加安全上限（代码硬上限 50 + 配置默认 20）。
+6. **视频候选范围**：高水位忽略置顶的已知预约/直播，以首个已知非活动视频为边界；本轮源状态优先于旧数据库状态。历史回填只入库，初次同步只建基线。真正的新候选先保存在 Playlist metadata 的 `watch_pending_video_ids`，再写入成员，直到目标阶段完成或明确不可用才清除；不再根据“最新 10 条”猜测处理范围，`force` 也不会扩大到无自动候选归属的历史视频。
+7. **失败恢复**：数量截断、预约暂缓、提交失败与进程中断均保留待办。重启读取当前候选策略的全部非空候选轮，空轮不会抹掉较早未完成任务。实际失败的重试 ID 在提交前快照，只有提交成功才消耗预算；等待轮与 fail-fast 未启动尾项不计为失败重试。活动 job/task 继续阻止重复提交。
+8. **直播元信息**：状态探测允许没有媒体格式的 metadata-only 结果；成功获取的直播状态不依赖发布日期是否为空。预约时间使用源 `release_timestamp`，与页面创建/上传日期分开显示，不把插值日期当开播日期。未开播时不占用下载队列；转为直播或回放后由后续轮次自动提交全流程。
 
 ### 已知限制与未来规划
 

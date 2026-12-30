@@ -166,6 +166,7 @@ class ChunkedSplitter:
                     api_key=self.api_key,
                     base_url=self.base_url,
                     proxy=self.proxy,
+                    segments=[seg.text for seg in source],
                 )
                 return self._realign_timestamps(ASRData(source), split_texts).segments
             except Exception as exc:

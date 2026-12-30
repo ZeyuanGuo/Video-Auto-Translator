@@ -1050,6 +1050,40 @@ class TestTaskParamsPersistence:
         assert progress == 1.0
 
 
+class TestProcessNumberReuse:
+    def test_job_of_a_reused_process_number_is_finished_not_killed(self, job_env, monkeypatch):
+        """电脑重启后，原来的进程号可能已经是别的程序。"""
+        from datetime import datetime
+        from vat.database import Database
+        jm, _, _ = job_env
+        Database(jm.db_path)
+        with jm._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO web_jobs (job_id, video_ids, steps, gpu_device, force, status, pid, owner, created_at)
+                   VALUES ('old', '["v1"]', '["download"]', 'auto', 0, 'running', ?, 'started-long-ago', ?)""",
+                (os.getpid(), datetime.now().isoformat()))
+        killed = []
+        monkeypatch.setattr("vat.web.jobs.processes.terminate_tree", lambda pid: killed.append(pid))
+        assert jm.cancel_job("old") is False
+        assert not killed and jm.get_job("old").status == JobStatus.FAILED
+
+    def test_crashed_command_line_run_does_not_block_the_video(self, job_env, monkeypatch):
+        from datetime import datetime, timedelta
+        from vat.database import Database
+        from vat.models import SourceType, TaskStatus, TaskStep, Video
+        jm, _, _ = job_env
+        db = Database(jm.db_path)
+        db.add_video(Video(id="cli", source_type=SourceType.YOUTUBE, source_url="https://youtu.be/cli"))
+        db.update_task_status("cli", TaskStep.WHISPER, TaskStatus.RUNNING)
+        monkeypatch.setattr(jm, "_start_job_process", lambda *_a, **_k: None)
+        with pytest.raises(JobConflictError):  # 还在运行
+            jm.submit_job(["cli"], ["whisper"])
+        with db.get_connection() as conn:
+            conn.execute("UPDATE tasks SET owner_pid = 99999999, heartbeat_at = ?",
+                         (datetime.now() - timedelta(minutes=10),))
+        assert jm.submit_job(["cli"], ["whisper"])
+
+
 class TestCancelJobContracts:
     def test_cancel_job_marks_cancel_requested_and_sends_sigterm(self, job_env, monkeypatch):
         jm, _, _ = job_env

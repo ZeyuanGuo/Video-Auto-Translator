@@ -10,6 +10,8 @@ from vat.utils.text_utils import count_words, is_mainly_cjk
 logger = setup_logger("split_by_llm")
 
 MAX_WORD_COUNT = 20  # 英文单词或中文字符的最大数量
+CONTENT_DIFF_THRESHOLD = 0.05  # 允许 5% 字符差异
+_EXTRA_TALK_MIN_CHARS = 10  # 前后多出这么多字才算多说的话，少于这个数可能只是标点
 MAX_STEPS = 3  # Agent loop最大尝试次数
 
 
@@ -88,6 +90,36 @@ def build_split_llm_request(
     }
 
 
+def _without_extra_talk(original_text: str, result_text: str) -> str:
+    """去掉模型在正文前后多说的话，例如思考过程或“以下是结果”。
+
+    断句不改原文，所以开头和结尾多出来、又不在原文里的大段文字一定不是字幕。
+    """
+    positions = [match.start() for match in re.finditer(r"<br>|\S", result_text) if match[0] != "<br>"]
+    original = re.sub(r"\s+", "", original_text)
+    result = "".join(result_text[index] for index in positions)
+    changes = [item for item in difflib.SequenceMatcher(None, original, result, autojunk=False).get_opcodes()]
+    start, end = 0, len(positions)
+    if changes and changes[0][0] != "equal":
+        _, a0, a1, b0, b1 = changes[0]
+        if (b1 - b0) - (a1 - a0) > _EXTRA_TALK_MIN_CHARS:
+            start = b1 - (a1 - a0)
+    if len(changes) > 1 and changes[-1][0] != "equal":
+        _, a0, a1, b0, b1 = changes[-1]
+        if (b1 - b0) - (a1 - a0) > _EXTRA_TALK_MIN_CHARS:
+            end = b0 + (a1 - a0)
+    if (start, end) == (0, len(positions)) or start >= end:
+        return result_text
+    logger.info(f"去掉模型多说的 {start + len(positions) - end} 个字")
+    return result_text[positions[start]:positions[end - 1] + 1]
+
+
+def _content_difference(original_text: str, split_result: List[str]) -> float:
+    """断句结果与原文的差异比例，忽略空白。"""
+    original, merged = (re.sub(r"\s+", "", item) for item in (original_text, "".join(split_result)))
+    return 1 - difflib.SequenceMatcher(None, original, merged, autojunk=False).ratio()
+
+
 def split_by_llm(
     text: str,
     model: str = "gpt-4o-mini",
@@ -104,6 +136,7 @@ def split_by_llm(
     api_key: str = "",
     base_url: str = "",
     proxy: str = "",
+    segments: List[str] | None = None,
 ) -> List[str]:
     """使用LLM进行文本断句
 
@@ -121,6 +154,7 @@ def split_by_llm(
         allow_model_upgrade: 是否允许在失败时升级到更强模型
         model_upgrade_chain: 模型升级顺序列表（从弱到强），仅在 allow_model_upgrade=True 时生效
         proxy: LLM 代理地址（空字符串=使用环境变量）
+        segments: 语音识别给出的原始分句。模型反复改动原文、结果不能用时按它断句，字幕内容不会丢
 
     Returns:
         断句后的文本列表
@@ -158,6 +192,9 @@ def split_by_llm(
             if result:
                 logger.warning(f"断句未通过验证，但无法继续升级模型，返回最后结果（降级）")
                 return result
+            elif segments:
+                logger.warning("模型多次改动原文，断句结果不可用，保留语音识别的原始分句")
+                return segments
             else:
                 raise RuntimeError("断句失败：LLM 未返回有效结果，且无法升级模型")
             
@@ -186,7 +223,8 @@ def _split_with_agent_loop(
     """使用agent loop 建立反馈循环进行文本断句，自动验证和修正
     
     Returns:
-        (result, success): 断句结果和是否成功
+        (result, success): 断句结果和是否成功。没有成功时，内容与原文一致、只是有的句子偏长的结果
+        仍会返回；内容对不上的不返回
     """
     request = build_split_llm_request(
         text=text,
@@ -227,6 +265,7 @@ def _split_with_agent_loop(
             continue
 
         # 解析结果
+        result_text = _without_extra_talk(text, result_text)
         result_text_cleaned = re.sub(r"\n+", "", result_text)
         split_result = [
             segment.strip()
@@ -238,7 +277,8 @@ def _split_with_agent_loop(
             logger.warning(f"解析结果为空: {result_text}")
             continue
             
-        last_result = split_result
+        if _content_difference(text, split_result) <= CONTENT_DIFF_THRESHOLD:
+            last_result = split_result
 
         # 验证结果
         is_valid, error_message = _validate_split_result(
@@ -271,7 +311,7 @@ def _split_with_agent_loop(
         )
 
     # MAX_STEPS 次尝试后仍未通过验证
-    return last_result if last_result else [text], False
+    return last_result or [], False
 
 
 def _validate_split_result(
@@ -304,7 +344,6 @@ def _validate_split_result(
     # 内容一致性检查：允许少量差异（LLM 可能修改标点、添删少量字符）
     # _realign_timestamps 的 diff 容错算法会处理这些差异
     # 只在差异过大（>5%）时触发反馈循环
-    CONTENT_DIFF_THRESHOLD = 0.05  # 允许 5% 字符差异
     
     if original_normalized != merged_normalized:
         matcher = difflib.SequenceMatcher(None, original_normalized, merged_normalized, autojunk=False)

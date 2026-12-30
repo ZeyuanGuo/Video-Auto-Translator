@@ -4,10 +4,12 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from vat.utils.user_files import user_file
+
 router = APIRouter(prefix="/api/prompts", tags=["prompts"])
 
 # Custom prompts 目录
-CUSTOM_PROMPTS_DIR = Path(__file__).parent.parent.parent / "llm" / "prompts" / "custom"
+CUSTOM_PROMPTS_DIR = user_file("vat/llm/prompts/custom")
 
 
 class PromptInfo(BaseModel):

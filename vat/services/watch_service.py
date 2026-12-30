@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..config import Config
+from .. import db_engine
 from ..database import Database, _process_identity
 from ..downloaders.youtube import is_restricted_youtube_entry
 from ..models import (
@@ -38,6 +39,7 @@ from ..services.process_job_submitter import (
     build_process_job_reconciler,
     build_process_job_submitter,
 )
+from ..utils import process
 from ..utils.logger import setup_logger
 
 logger = setup_logger("watch_service")
@@ -111,7 +113,8 @@ class WatchService:
         self._safety_cap = 50
         self._process_job_submitter = process_job_submitter or build_process_job_submitter(config)
         self._process_job_reconciler = (
-            process_job_reconciler or build_process_job_reconciler(str(db.db_path))
+            process_job_reconciler or build_process_job_reconciler(
+                str(db.db_path), str(getattr(db, "output_base_dir", "") or ""))
         )
     
     def run(self):
@@ -514,8 +517,7 @@ class WatchService:
         try:
             with self.db.get_connection() as conn:
                 rows = conn.execute(
-                    """SELECT status, pid, video_ids
-                       FROM web_jobs WHERE status IN ('pending', 'running')"""
+                    """SELECT * FROM web_jobs WHERE status IN ('pending', 'running')"""
                 ).fetchall()
                 for row in rows:
                     try:
@@ -527,7 +529,8 @@ class WatchService:
                     if row["status"] == "pending":
                         return True
                     pid = row["pid"]
-                    if pid and self._is_pid_alive(pid):
+                    owner = row["owner"] if "owner" in row.keys() else None
+                    if pid and self._is_owner_alive(pid, owner):
                         return True
                     has_stale_job = True
                     # The process no longer owns this video, but task rows may
@@ -694,16 +697,9 @@ class WatchService:
                 session_id = row['session_id']
                 
                 # PID alone is not an ownership proof: Linux may reuse it.
-                if existing_pid and self._is_pid_alive(existing_pid):
-                    try:
-                        existing_config = json.loads(row["config"] or "{}")
-                    except (TypeError, ValueError):
-                        existing_config = {}
-                    expected_identity = existing_config.get("pid_identity")
-                    identity_matches = (
-                        not expected_identity
-                        or expected_identity == _process_identity(existing_pid)
-                    )
+                expected_identity = self._recorded_identity(row)
+                if existing_pid and self._is_owner_alive(existing_pid, expected_identity):
+                    identity_matches = self._identity_matches(existing_pid, expected_identity)
                     if not identity_matches:
                         logger.info(
                             "清理 PID 已复用的 Watch session %s (pid=%s)",
@@ -716,7 +712,7 @@ class WatchService:
                             f"强制覆盖: 停止已有 session {session_id} "
                             f"(pid={existing_pid}, playlists={overlap})"
                         )
-                        self._stop_existing_session(session_id, existing_pid)
+                        self._stop_existing_session(session_id, existing_pid, expected_identity)
                     else:
                         raise RuntimeError(
                             f"Playlist {overlap} 已被 session {session_id} "
@@ -806,15 +802,11 @@ class WatchService:
                 f"从先前 Watch session 恢复 {recovered_count} 个未完成候选"
             )
 
-    def _stop_existing_session(self, session_id: str, pid: int):
-        """停止已有的 session（发送 SIGTERM）"""
-        import signal
-        try:
-            os.kill(pid, signal.SIGTERM)
-            # 等待一小段时间让进程退出
-            time.sleep(2)
-        except (ProcessLookupError, PermissionError):
-            pass
+    def _stop_existing_session(self, session_id: str, pid: int, identity: Optional[str] = None):
+        """停止已有的 session，它可能运行在另一台机器上"""
+        self.request_stop(self.db, pid, identity)
+        # 等待一小段时间让进程退出
+        time.sleep(2)
         self._mark_session_stopped(session_id, error="被新 session 强制替换")
     
     def _create_session(self):
@@ -829,13 +821,14 @@ class WatchService:
             'fail_fast': self.fail_fast,
             'once': self.once,
             'watch_candidate_policy': 'newer-than-known',
-            'pid_identity': _process_identity(self._pid),
+            'pid_identity': db_engine.owner_marker(self.db.db_path, self._pid),
         }, ensure_ascii=False)
         
         # The preflight check in run() is useful for a clear error, but it is
         # not an ownership boundary: two Watch processes can pass it at the
         # same time. Serialize the overlap check and INSERT in one SQLite
         # transaction so only one process can claim a playlist set.
+        replaced = []
         with self.db.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
@@ -851,13 +844,9 @@ class WatchService:
                     continue
 
                 existing_pid = row["pid"]
-                if existing_pid and self._is_pid_alive(existing_pid):
-                    try:
-                        existing_config = json.loads(row["config"] or "{}")
-                    except (TypeError, ValueError):
-                        existing_config = {}
-                    expected_identity = existing_config.get("pid_identity")
-                    if expected_identity and expected_identity != _process_identity(existing_pid):
+                expected_identity = self._recorded_identity(row)
+                if existing_pid and self._is_owner_alive(existing_pid, expected_identity):
+                    if not self._identity_matches(existing_pid, expected_identity):
                         conn.execute(
                             """UPDATE watch_sessions SET status = 'stopped',
                                stopped_at = ?, error = ? WHERE session_id = ?""",
@@ -870,10 +859,7 @@ class WatchService:
                             f"(pid={existing_pid}) 监控中。"
                             "使用 --force 强制覆盖，或先停止已有 session。"
                         )
-                    try:
-                        os.kill(existing_pid, signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                    replaced.append((existing_pid, expected_identity))
                     conn.execute(
                         """UPDATE watch_sessions SET status = 'stopped',
                            stopped_at = ?, error = ? WHERE session_id = ?""",
@@ -898,6 +884,8 @@ class WatchService:
                 now.isoformat(),
                 now.isoformat(),
             ))
+        for pid, identity in replaced:  # 停止请求也要写数据库，放在上面的事务里会自己等自己
+            self.request_stop(self.db, pid, identity)
     
     def _update_session_stats(self, new_found: int, jobs_submitted: int):
         """更新 session 的累计统计"""
@@ -996,27 +984,37 @@ class WatchService:
     
     @staticmethod
     def _is_pid_alive(pid: int) -> bool:
-        """检查进程是否存活"""
-        if pid <= 0:
-            return False
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        """检查本机进程是否存活"""
+        return process.is_alive(pid)
 
+    def _is_owner_alive(self, pid: int, identity: Optional[str]) -> bool:
+        """检查进程是否存活，它可能运行在另一台机器上"""
+        if db_engine.owned_elsewhere(identity):
+            return db_engine.remote_owner_alive(self.db.db_path, identity, pid)
+        return self._is_pid_alive(pid)
+
+    @staticmethod
+    def _recorded_identity(row) -> Optional[str]:
+        """watch_sessions 记录中的进程标识"""
         try:
-            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as status_file:
-                for line in status_file:
-                    if line.startswith("State:") and "Z" in line.split():
-                        try:
-                            os.waitpid(pid, os.WNOHANG)
-                        except ChildProcessError:
-                            pass
-                        return False
-        except FileNotFoundError:
-            return False
-        return True
+            return json.loads(row["config"] or "{}").get("pid_identity")
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    @staticmethod
+    def _identity_matches(pid: int, identity: Optional[str]) -> bool:
+        """进程号没有被别的程序重复使用；其他机器上的进程由心跳保证"""
+        if not identity or db_engine.owned_elsewhere(identity):
+            return True
+        return identity.rpartition("|")[2] == _process_identity(pid)
+
+    @staticmethod
+    def request_stop(db, pid: int, identity: Optional[str]) -> None:
+        """请求 Watch 进程停止"""
+        if db_engine.owned_elsewhere(identity):
+            db_engine.stop_remote_owner(db.db_path, identity, pid)
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass

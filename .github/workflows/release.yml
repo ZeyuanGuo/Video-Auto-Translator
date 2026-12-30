@@ -1,0 +1,33 @@
+# 推送 v版本号 标签时，生成 Windows 安装包并放到 Releases
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-installer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 准备工具
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nsis
+          pip install uv pillow
+      - name: 核对版本号
+        if: github.ref_type == 'tag'
+        run: grep -qx "__version__ = \"${GITHUB_REF_NAME#v}\"" vat/__init__.py
+      - name: 生成安装包
+        run: python packaging/windows/build.py --output dist
+      - name: 发布
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/VAT-Setup-* --title "VAT ${GITHUB_REF_NAME#v}" --notes-file packaging/windows/发布说明.md --verify-tag

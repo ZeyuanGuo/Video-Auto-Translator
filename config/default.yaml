@@ -1,17 +1,17 @@
 # VAT 默认配置文件
 # 首次使用请优先运行 `vat init` 生成 `config/config.yaml`，再按自己的环境修改。
 # 本文件同时作为完整字段参考；不建议新手直接整份照抄。
-# 下方出现的作者环境绝对路径与 `llm.credentials_path` 仅为示例，必须改成你自己的环境。
+# 本文件只放通用默认值；与机器有关的路径、代理、接口地址和密钥请写在 `config/config.yaml`。
 
 # =============================================================================
 # 存储配置 - 所有文件和模型的路径管理
-# 注意：本段中的 /local/gzy/... 绝对路径只是作者环境示例，不能直接照抄。
+# 相对路径以启动命令所在目录为准；正式使用时建议在 config.yaml 中写绝对路径。
 # =============================================================================
 storage:
-  work_dir: "/local/gzy/4090/vat/work"              # 工作目录（临时文件、处理中的文件）
-  output_dir: "/local/gzy/4090/vat/data/videos"     # 输出根目录（每个视频路径 = output_dir/video_id，运行时计算）
-  database_path: "/local/gzy/4090/vat/data/database.db" # 数据库路径
-  models_dir: "/local/gzy/4090/vat/models"          # 所有模型文件的统一存储根目录
+  work_dir: "./work"                                   # 工作目录（临时文件、处理中的文件）
+  output_dir: "./data/videos"                          # 输出根目录（每个视频路径 = output_dir/video_id，运行时计算）
+  database_path: "./data/database.db"                  # 数据库路径；几台机器共用时填 postgresql:// 开头的地址，见 docs/multi_machine.md
+  models_dir: "./models"                               # 所有模型文件的统一存储根目录
   resource_dir: "vat/resources"                        # 资源目录（字体、样式模板等）
   fonts_dir: "vat/resources/fonts"                     # 字体目录
   subtitle_style_dir: "vat/resources/subtitle_style"   # 字幕样式模板目录
@@ -26,7 +26,7 @@ storage:
 downloader:
   youtube:
     # 代理：引用全局配置 proxy.http_proxy
-    format: "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]"
+    format: "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]"
     max_workers: 1                          # 同时下载数量
     
     # 字幕下载配置
@@ -42,19 +42,24 @@ downloader:
     remote_components: ["ejs:github"]       # yt-dlp 远程组件，解决 YouTube JS challenge
                                             # 推荐 ["ejs:github"]，留空列表 [] 表示不启用
     download_delay: 30                       # 批量下载视频间的延迟（秒），防止 YouTube 限流。0 表示不延迟
+    min_height: 0                            # 可选绝对最低高度；0 表示允许源本身只有低清
+    require_best_quality: true               # 有更高可用流但下载结果更低时失败
+    min_duration_ratio: 0.9                  # YouTube 实际媒体时长最低为元数据时长的比例
+    duration_tolerance_seconds: 30           # 时长门禁允许的绝对误差（秒）
 
   # 场景识别（下载时根据标题/简介判断视频场景，极简单的分类任务）
   # 留空则继承全局 llm 配置
   # scene_identify:
   #   model: "gpt-5.4"                      # 断句使用的 LLM 模型（断句对模型要求低，用便宜模型即可）
   #   api_key: "${SUB2API_KEY}"         # 中转站 API Key
-  #   base_url: "http://gammalab.nginx.show:11455"
+  #   base_url: "https://api.example.com/v1"
 
   # 视频信息翻译（下载/同步时翻译标题、描述、标签，推荐B站分区，需要一定润色能力）
   # 留空则继承全局 llm 配置
   video_info_translate:
-    model: "gemini-3-flash-preview"              # 翻译模型（默认继承全局 llm；当前默认走 Vertex ADC）
-    api_key: "${VAT_GEMINI_KEY}"         # 中转站 API Key
+    model: "gemini-3.8-flash"                   # 接口实际可用模型（原 high 别名无可用账户）
+    api_key: "${VAT_TRANSLATE_API_KEY}"         # OpenAI-compatible 中转站 API Key
+    base_url: ""                              # 留空 = 使用全局 llm 配置
 
 # =============================================================================
 # 语音识别配置
@@ -121,9 +126,9 @@ asr:
     min_words_english: 1                    # 英文每句最小单词数（软性建议）
     recommend_words_cjk: 12                 # 中文/日文每句推荐字符数（软性建议，理想长度）
     recommend_words_english: 8              # 英文每句推荐单词数（软性建议，理想长度）
-    model: "gpt-5.5"                      # 断句使用的 LLM 模型（断句对模型要求低，用便宜模型即可）
-    # api_key: "${SUB2API_KEY}"         # 中转站 API Key
-    # base_url: "http://gammalab.nginx.show:11455" #"https://api.videocaptioner.cn" # 中转站 Base URL
+    model: "gpt-6.1-sol"                  # 断句使用的 LLM 模型
+    api_key: "${VAT_GPT_API_KEY}"         # OpenAI-compatible 中转站 API Key
+    base_url: ""                              # 留空 = 使用全局 llm 配置
     
     # 模型升级链：断句失败时自动尝试更强模型（默认关闭）
     allow_model_upgrade: false              # 是否启用模型升级
@@ -131,9 +136,10 @@ asr:
     
     # 分块配置（新增）
     enable_chunking: true                   # 是否启用分块（长视频启用）
-    chunk_size_sentences: 50                # 每块句子数
+    chunk_size_sentences: 35                # 每块句子数；控制单次请求延迟，避免网关 120s 超时
     chunk_overlap_sentences: 1              # 块之间重叠句子数   todo: 大于1可能有问题：LLM 在 overlap 区域内会重新断句，导致“句子条数”不稳定。
     chunk_min_threshold: 30                 # 少于此句子数不分块
+    chunk_concurrency: 3                    # 同时请求 LLM 的块数上限，避免长直播突发流量
   
   # 后处理配置（新增）- 幻觉检测、重复清理、日语处理
   postprocessing:
@@ -171,13 +177,13 @@ translator:
   
   # LLM 翻译器配置 (在线)
   llm:
-    model: "gemini-3-flash-preview"              # 翻译模型（默认继承全局 llm；当前默认走 Vertex ADC）
-    api_key: "${VAT_GEMINI_KEY}"                             # 留空 = 使用全局 llm 配置
-    # base_url: ""                            # 留空 = 使用全局 llm 配置
+    model: "gemini-3.8-flash"                   # 接口实际可用模型（原 high 别名无可用账户）
+    api_key: "${VAT_TRANSLATE_API_KEY}"         # OpenAI-compatible 中转站 API Key
+    base_url: ""                              # 留空 = 使用全局 llm 配置
     enable_reflect: true                    # 反思翻译（启用后质量更高，但消耗更多 token）
     batch_size: 100                          # 每批处理的字幕数量
     thread_num: 3                            # 并发线程数（Vertex Gemini 共享容量下 10 容易触发 429；默认保守设为 3）
-    custom_prompt: "fubuki"                       # 自定义提示词文件名（相对于 vat/llm/prompts/custom/），如 "translate/example.md"，空字符串表示不使用
+    custom_prompt: ""                             # 自定义提示词文件名（相对于 vat/llm/prompts/custom/），如 "translate/example.md"，空字符串表示不使用
     enable_context: true                    # 是否启用前文上下文
     enable_fallback: false                  # 批量翻译失败时是否回退到逐条翻译（关闭=直接报错重跑，推荐）
     
@@ -188,7 +194,7 @@ translator:
     #       不能直接用模型名。请在火山引擎控制台创建推理端点后填入 endpoint ID。
     optimize:
       enable: true                          # 是否启用字幕优化（修正错别字、统一术语）
-      custom_prompt: "fubuki"                     # 优化自定义提示词文件名
+      custom_prompt: ""                           # 优化自定义提示词文件名
       # model: "kimi-k2.5"                          # 优化模型
       # api_key: "${VAT_VOLC_APIKEY}"               # 火山引擎 API Key
       # base_url: "https://ark.cn-beijing.volces.com/api/coding/v3"  # 火山引擎方舟 API
@@ -246,7 +252,7 @@ uploader:
   bilibili:
     # 连接设置（上传投稿内容设置见 config/upload.yaml，支持 Web UI 在线编辑）
     cookies_file: "cookies/bilibili/account.json"  # Cookie文件路径（获取方式: vat bilibili login 或 Web UI）
-    line: "AUTO"                            # 上传线路：AUTO/bda2/qn/ws
+    line: "bda2"                            # 上传线路：AUTO/bda2/qn/ws
     threads: 3                              # 上传线程数
     upload_interval: 60                     # 多视频上传时视频间的等待间隔（秒），防止触发B站风控
     
@@ -259,7 +265,7 @@ gpu:
                                             # "cuda:N": 使用指定 GPU (N = 0, 1, 2, ...)
                                             # "cpu": 显式使用 CPU（不推荐，违反 GPU 原则）
   allow_cpu_fallback: false                 # 是否允许 CPU 回退（默认 false，遵循 GPU 原则）
-  min_free_memory_mb: 8000                  # 自动选择时的最小空闲显存要求 (MB)
+  min_free_memory_mb: 8000                  # 自动选择时的最小空闲显存要求 (MB)；显卡都不满足时，任务会等到有显卡空出来
 
 # =============================================================================
 # 并发配置
@@ -267,6 +273,8 @@ gpu:
 concurrency:
   gpu_devices: [0]                    # 可用GPU列表（多 GPU 调度时使用）
   max_concurrent_per_gpu: 1                 # 每个GPU同时处理的视频数
+  max_concurrent_downloads: 1               # YouTube/直链全局下载 lane；直播占用时其余任务排队
+  max_concurrent_uploads: 1                 # Bilibili 全局上传 lane
 
 # =============================================================================
 # 日志配置
@@ -281,30 +289,33 @@ logging:
 # =============================================================================
 llm:
   provider: "openai_compatible"                  # openai_compatible / vertex_native
-  auth_mode: "adc"                           # Vertex Native 认证方式：api_key / adc；当前项目默认使用 adc
-  api_key: "${VAT_GPT_KEY}"                                # Vertex ADC 不使用 API key；若未来切回 openai_compatible/Vertex API key，再填对应 key
-  base_url: "http://gamma.nginx.show:11455"                               # Vertex Native 留空；若未来切回 openai_compatible，再填兼容端点
-  model: "gpt-5.5"            # 全局默认模型（各阶段未指定 model 时的 fallback）
+  auth_mode: "api_key"                       # OpenAI-compatible 认证方式
+  api_key: "${VAT_GPT_API_KEY}"              # 全局 GPT API Key
+  base_url: ""                               # OpenAI-compatible Base URL，例如 https://api.example.com/v1
+  model: "gpt-6.1-sol"                       # 全局默认模型（各阶段未指定 model 时的 fallback）
   location: "global"                         # Vertex Native 使用的区域
-  project_id: "vertex-490203"                # Vertex ADC 使用的 GCP project_id
-  # `credentials_path` 是作者环境示例路径；请改成你自己的 service account JSON 绝对路径。
-  credentials_path: "/home/gzy/.ssh/vat_vertex.json"  # Vertex ADC service account JSON 绝对路径
+  project_id: ""                             # Vertex ADC 使用的 GCP project_id
+  credentials_path: ""                       # Vertex ADC service account JSON 绝对路径
 
 # =============================================================================
 # 代理配置（全局默认 + 各环节独立覆盖）
 # =============================================================================
 proxy:
-  http_proxy: "http://localhost:26910"       # 全局默认代理（用于下载器、HuggingFace 模型加载、LLM API 等）
-                                            # 留空字符串 "" 表示不使用代理 # yiyuan 2000g
+  http_proxy: ""                             # 全局默认代理，例如 http://localhost:7890；大流量阶段可用下方各环节单独指定
+                                            # 留空表示继承宿主环境；强制直连填写 direct
   # 各环节代理覆盖（留空或不设置 = 使用全局 http_proxy）
   # 解析优先级：环节专属 → llm（LLM环节共用） → http_proxy
-  # downloader: "http://localhost:26920"                          # 下载器（YouTube 访问） zqm inf
-  # llm: ""                                 # 所有 LLM API 调用的默认代理
-  translate: "http://localhost:26901"                           # 翻译 LLM（当前环境下对 Vertex ADC token 刷新更稳定） # glados
-  optimize: ""                              # 优化 LLM（火山引擎国内服务，不需要代理）
-  # split: ""                               # 断句 LLM
-  # scene_identify: ""                      # 场景识别 LLM
-  video_info_translate: "http://localhost:26901"                # 视频信息翻译 LLM
+  downloader: ""                            # 下载器（YouTube 访问）
+  llm: ""                                   # 所有 LLM API 调用的默认代理
+  uploader: ""                              # B 站投稿；强制直连填写 direct
+  translate: ""                             # 翻译 LLM
+  optimize: ""                              # 优化 LLM
+  split: ""                                 # 断句 LLM
+  scene_identify: ""                        # 场景识别 LLM
+  video_info_translate: ""                  # 视频信息翻译 LLM
+  candidates:
+    # 下载遇到 403 或网络错误时按顺序换用的出口；每个出口都要通过最高画质与完整性检查
+    downloader: []                          # 例如 ["http://localhost:7890", "http://localhost:7891"]
 
 # =============================================================================
 # Web UI 配置
@@ -312,6 +323,8 @@ proxy:
 web:
   host: "0.0.0.0"                            # 监听地址（0.0.0.0 表示所有网卡）
   port: 13579                                 # 监听端口
+  easy_mode: false                            # 家用版：开启“准备”和“快捷翻译”页面，只接受本机浏览器访问
+  access_password: ""                         # 访问密码，也可用环境变量 VAT_WEB_PASSWORD；留空则同一网络里的人都能打开网页
 
 # =============================================================================
 # Watch 模式配置（自动监控 Playlist 并处理新视频）
@@ -322,3 +335,4 @@ watch:
   max_new_videos_per_round: 20                # 每轮最多提交的新视频数（0=使用代码内安全上限50）
   default_concurrency: 1                      # 提交任务时的默认并发数
   max_retries: 3                              # 同一视频最大重试次数（跨轮次累计）
+  fetch_upload_dates: false                   # Watch 默认只发现新视频，不逐条请求日期（避免 YouTube PO token 阻塞）

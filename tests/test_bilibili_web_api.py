@@ -443,7 +443,7 @@ class TestBilibiliJobSubmissionRoutes:
     @pytest.mark.anyio
     async def test_season_sync_route_submits_tools_job(self, app, client, monkeypatch):
         job_manager = _FakeJobManager()
-        fake_db = SimpleNamespace(update_video=lambda *args, **kwargs: None)
+        fake_db = SimpleNamespace(patch_metadata=lambda *args, **kwargs: None)
         fake_playlist = SimpleNamespace(
             id="PL1",
             metadata={"upload_config": {"season_id": 42}},

@@ -2,8 +2,10 @@
 Faster-Whisper语音识别封装
 集成 ASRData 和 ChunkedASR 支持
 """
+import gc
 import os
 import json
+import re
 import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Callable, Union
@@ -18,11 +20,14 @@ except ImportError:
 from .asr_data import ASRData, ASRDataSeg
 from .chunked_asr import ChunkedASR
 from .model_source import (
+    WhisperModelUnavailable,
     ensure_whisper_model_source_available,
     format_whisper_model_load_error,
+    local_whisper_model_dir,
 )
 from vat.media import extract_audio_ffmpeg
 from vat.utils.gpu import resolve_gpu_device, get_cuda_device_index
+from vat.utils.hardware import asr_plans
 from vat.utils.logger import setup_logger
 
 logger = setup_logger("whisper_asr")
@@ -76,11 +81,15 @@ class WhisperASR:
         num_speakers: Optional[int],
         min_speakers: Optional[int],
         max_speakers: Optional[int],
+        # 自动回退（config.gpu）
+        allow_cpu_fallback: bool = False,
+        min_free_memory_mb: int = 8000,
+        wait_for_gpu: bool = False,
     ):
         """
         初始化Whisper转录器
         
-        注意：所有参数必须从 config 统一配置传入，禁止使用默认值。
+        注意：识别参数必须从 config 统一配置传入，禁止使用默认值。
         遵循项目"单一数据源原则"：配置有且只有一个来源（config 文件）。
         
         Args:
@@ -105,15 +114,24 @@ class WhisperASR:
             vad_max_speech_duration_s: 最大语音段时长
             vad_min_silence_duration_ms: 最小静音时长
             vad_speech_pad_ms: 语音前后填充时长
+            allow_cpu_fallback: 显卡用不了时依次降低精度、改用处理器（默认失败就报错）
+            min_free_memory_mb: 自动选卡时要求的最小空闲显存
+            wait_for_gpu: 显卡都被别的程序占用时等它空出来，而不是报错
         """
         if not use_pipeline and not FASTER_WHISPER_AVAILABLE:
             raise ImportError("faster-whisper未安装，请运行: pip install faster-whisper")
         
         self.model_name = model_name
-        self.compute_type = compute_type
+        self.allow_cpu_fallback = allow_cpu_fallback
+        self.min_free_memory_mb = min_free_memory_mb
+        self.wait_for_gpu = wait_for_gpu
         
         # GPU 设备解析：支持 "auto", "cpu", "cuda:N" 格式
         self._resolve_device(device)
+        # 可用的运行方式，前面的失败后依次换下一个；不允许回退时只有配置的那一种
+        self._plans = asr_plans(self.device, compute_type, allow_cpu_fallback)
+        self._plan_lock = threading.Lock()
+        self._use_plan(self._plans[0])
         self.language = language
         self.vad_filter = vad_filter
         self.beam_size = beam_size
@@ -184,8 +202,9 @@ class WhisperASR:
         try:
             device_str, gpu_id = resolve_gpu_device(
                 device,
-                allow_cpu_fallback=False,  # 遵循 GPU 原则
-                min_free_memory_mb=8000   # ASR模型需要约8GB显存
+                allow_cpu_fallback=self.allow_cpu_fallback,
+                min_free_memory_mb=self.min_free_memory_mb,
+                wait_if_busy=self.wait_for_gpu,
             )
             self.device = device_str
             self.gpu_id = gpu_id
@@ -201,6 +220,56 @@ class WhisperASR:
             logger.error(f"GPU 解析失败: {e}")
             raise
     
+    def _use_plan(self, plan) -> None:
+        self.plan = plan
+        self.device = plan.device
+        self.compute_type = plan.compute_type
+        if plan.device == "cpu":
+            self.gpu_id = None
+
+    def _switch_plan(self, failed_plan, error: Exception) -> bool:
+        """当前方式失败后换下一个。没有可换的，或者换了也没用时返回 False。"""
+        if isinstance(error, (WhisperModelUnavailable, FileNotFoundError)):
+            return False
+        with self._plan_lock:
+            if self.plan is not failed_plan:
+                return True  # 并行的另一段已经换过了
+            position = self._plans.index(failed_plan) + 1
+            if position >= len(self._plans):
+                return False
+            logger.warning(f"识别模型以{failed_plan}运行失败，改用{self._plans[position]}: {error}")
+            with self._model_cache_lock:
+                for key in [key for key, model in self._model_cache.items() if model is self.model]:
+                    del self._model_cache[key]
+            self.model = None
+            gc.collect()  # 先释放显存，再加载下一个
+            self._use_plan(self._plans[position])
+            return True
+
+    def _run_with_plans(self, action: Callable, progress_callback: Optional[Callable[[str], None]] = None):
+        """加载模型并执行 action；显卡报错时按 self._plans 换下一种方式重来。"""
+        while True:
+            plan = self.plan
+            try:
+                self._ensure_model_loaded()
+                return action()
+            except Exception as error:
+                if not self._switch_plan(plan, error):
+                    raise
+                if progress_callback:
+                    progress_callback(f"{plan}用不了，已自动改用{self.plan}继续识别")
+
+    def _detect_language(self, audio_path: Path) -> str:
+        """从音频里有人声的部分判断语言，让各分块按同一种语言识别。"""
+        from faster_whisper.audio import decode_audio
+
+        audio = decode_audio(str(audio_path))
+        language, probability, _ = self._run_with_plans(
+            lambda: self.model.detect_language(audio, vad_filter=True, language_detection_segments=4)
+        )
+        logger.info(f"自动判断语言: {language}（概率 {probability:.2f}）")
+        return language
+
     def _ensure_model_loaded(self):
         """确保模型已加载（线程安全）"""
         if self.model is not None or (self.use_pipeline and hasattr(self, 'pipe')):
@@ -286,11 +355,12 @@ class WhisperASR:
                 
                 
                 # 构建模型参数
+                local_dir = local_whisper_model_dir(self.model_name, self.download_root)
                 model_kwargs = {
                     "device": self.device,
                     "compute_type": self.compute_type,
                 }
-                if self.download_root:
+                if self.download_root and not local_dir:
                     model_kwargs["download_root"] = self.download_root
                 
                 # 通过 device_index 指定目标 GPU，不依赖 CUDA_VISIBLE_DEVICES
@@ -301,7 +371,7 @@ class WhisperASR:
                 # 加载模型
                 try:
                     model = WhisperModel(
-                        self.model_name,
+                        local_dir or self.model_name,
                         **model_kwargs
                     )
                 except Exception as e:
@@ -347,13 +417,17 @@ class WhisperASR:
         Returns:
             ASRData 对象包含所有转录片段
         """
+        if not self.use_pipeline:
+            return self._run_with_plans(
+                lambda: self._asr_with_faster_whisper(audio_path, language, progress_callback),
+                progress_callback,
+            )
+
         self._ensure_model_loaded()
         
         if self.use_pipeline:
             # return self._asr_with_pipeline(audio_path, language, progress_callback)
             raise NotImplementedError
-        else:
-            return self._asr_with_faster_whisper(audio_path, language, progress_callback)
 
     # def _asr_with_pipeline(
     #     self,
@@ -480,8 +554,8 @@ class WhisperASR:
         if progress_callback:
             progress_callback(f"开始转录: {audio_path}")
         
-        # 使用的语言
-        lang = language or self.language
+        # 使用的语言；留空表示由模型自动判断
+        lang = language or self.language or None
         
         # 构建VAD参数
         vad_parameters = None
@@ -494,8 +568,11 @@ class WhisperASR:
                 "speech_pad_ms": self.vad_speech_pad_ms,
             }
         
-        # 执行转录
-        segments, info = self.model.transcribe(
+        # 执行转录。先取到局部变量：并行的另一段切换运行方式时会清空 self.model
+        model = self.model
+        if model is None:
+            raise RuntimeError("识别模型正在切换运行方式")
+        segments, info = model.transcribe(
             str(audio_path),
             language=lang,
             vad_filter=self.vad_filter,
@@ -533,7 +610,8 @@ class WhisperASR:
                 ))
             
             if progress_callback:
-                progress_callback(f"[{segment.start:.2f}s -> {segment.end:.2f}s] {text}")
+                percent = min(99, int(segment.end * 100 / info.duration)) if info.duration else 0
+                progress_callback(f"已识别 {percent}% [{segment.start:.2f}s -> {segment.end:.2f}s] {text}")
         
         return ASRData(asr_segments)
     
@@ -624,6 +702,8 @@ class WhisperASR:
         # 检测多 GPU 环境
         from .chunked_asr import _get_available_gpu_count
         gpu_count = _get_available_gpu_count() if self.device == 'cuda' else 0
+        if self.allow_cpu_fallback:
+            gpu_count = min(gpu_count, 1)  # 允许自动回退的个人电脑只用一张卡，在本进程里切换运行方式
         use_multi_gpu = gpu_count > 1
         
         # 决定是否使用 ChunkedASR（worker 进程模式）：
@@ -642,22 +722,27 @@ class WhisperASR:
                 else:
                     progress_callback(f"音频时长 {duration_seconds/60:.1f} 分钟，使用分块处理")
             
+            source_language = language or self.language
+            if not source_language and not use_multi_gpu:
+                source_language = self._detect_language(audio_path)
+
             # 创建 ChunkedASR 包装器
             chunked_asr = ChunkedASR(
                 asr_class=WhisperASRAdapter,
                 audio_path=str(audio_path),
                 asr_kwargs={
                     'whisper_asr': self,
-                    'language': language or self.language,
+                    'language': source_language or None,
                 },
                 chunk_length=self.chunk_length_sec,
                 chunk_overlap=self.chunk_overlap_sec,
                 chunk_concurrency=self.chunk_concurrency,
+                gpu_count=gpu_count,
             )
             
             # 执行分块转录
             return chunked_asr.run(lambda progress, msg: 
-                progress_callback(msg) if progress_callback else None)
+                progress_callback(f"已识别 {progress}% {msg}") if progress_callback else None)
         else:
             # 单 GPU + 短音频：直接在主进程转录
             if progress_callback and duration_seconds > 0:
@@ -683,7 +768,8 @@ class WhisperASR:
         except (FileNotFoundError, RuntimeError) as e:
             raise RuntimeError(str(e)) from e
     
-    def save_results_as_json(self, asr_data: ASRData, output_path: Path):
+    @staticmethod
+    def save_results_as_json(asr_data: ASRData, output_path: Path):
         """
         保存结果为JSON格式
         
@@ -789,6 +875,14 @@ class WhisperCPPASR:
         return ASRData(asr_segments)
 
 
+def _split_progress(callback: Callable[[int, str], None]) -> Callable[[str], None]:
+    """把“已识别 35% ……”这样的消息拆成百分比和正文，交给按数字汇总进度的回调。"""
+    def report(message: str) -> None:
+        match = re.match(r"已识别 (\d+)% ?(.*)", message, re.DOTALL)
+        callback(int(match.group(1)), match.group(2)) if match else callback(0, message)
+    return report
+
+
 class WhisperASRAdapter:
     """
     Whisper转录器适配器，用于 ChunkedASR
@@ -827,7 +921,7 @@ class WhisperASRAdapter:
             
             try:
                 # 转录临时文件
-                progress_callback = lambda msg: callback(50, msg) if callback else None
+                progress_callback = _split_progress(callback) if callback else None
                 asr_data = self.whisper_asr.asr_audio(
                     Path(tmp_path),
                     language=self.language,
@@ -841,7 +935,7 @@ class WhisperASRAdapter:
                 Path(tmp_path).unlink(missing_ok=True)
         else:
             # 直接转录文件
-            progress_callback = lambda msg: callback(50, msg) if callback else None
+            progress_callback = _split_progress(callback) if callback else None
             asr_data = self.whisper_asr.asr_audio(
                 Path(self.audio_input),
                 language=self.language,

@@ -25,7 +25,6 @@ from vat.utils.resource_lock import (
     ResourceLock,
     resource_lock,
     _is_pid_alive,
-    _HEARTBEAT_INTERVAL,
     _HEARTBEAT_TIMEOUT,
 )
 
@@ -371,9 +370,9 @@ class TestTimeout:
 class TestHeartbeat:
     """心跳测试"""
     
-    def test_heartbeat_updates_activity(self, db_path):
+    def test_heartbeat_updates_activity(self, db_path, monkeypatch):
         """测试心跳线程更新 last_activity_at"""
-        # 使用较短的心跳间隔来加速测试
+        monkeypatch.setattr("vat.utils.resource_lock._HEARTBEAT_INTERVAL", 0.5)
         lock = ResourceLock(db_path, 'test_hb', timeout_seconds=5, lock_ttl_seconds=60)
         lock.acquire()
         
@@ -387,7 +386,7 @@ class TestHeartbeat:
         conn.close()
         
         # 等待一个心跳周期
-        time.sleep(_HEARTBEAT_INTERVAL + 2)
+        time.sleep(1.5)
         
         # 检查 last_activity_at 是否已更新
         conn = sqlite3.connect(db_path)
@@ -439,13 +438,17 @@ class TestConcurrency:
         active = 0
         peak_active = 0
         active_lock = threading.Lock()
+        two_inside = threading.Event()
 
         def worker():
             nonlocal active, peak_active
-            with resource_lock(db_path, 'test_thread_multi', cooldown_seconds=0, timeout_seconds=10, max_concurrent=2):
+            with resource_lock(db_path, 'test_thread_multi', cooldown_seconds=0, timeout_seconds=30, max_concurrent=2):
                 with active_lock:
                     active += 1
                     peak_active = max(peak_active, active)
+                    if active >= 2:
+                        two_inside.set()
+                two_inside.wait(timeout=10)  # 等第二个线程进来，机器繁忙时也能确定地观察到并行
                 time.sleep(0.2)
                 with active_lock:
                     active -= 1

@@ -32,6 +32,23 @@ PROCESSED_FILE_NAMES = {
 PROCESSED_SUFFIXES = {".ass"}
 
 
+def matches_recorded_file(path: Path, recorded_path, recorded_size, recorded_mtime_ns) -> bool:
+    """判断 path 是否就是之前记录过的那个文件。
+
+    只比较文件名、大小和修改时间，不比较所在目录：存储搬家后目录会变，文件没有变。
+    修改时间精确到微秒，部分文件系统存不下纳秒。
+    """
+    if not recorded_path or recorded_size is None or recorded_mtime_ns is None:
+        return False
+    stat = path.stat()
+    recorded_name = str(recorded_path).replace("\\", "/").rsplit("/", 1)[-1]
+    return (
+        recorded_name == path.name
+        and int(recorded_size) == stat.st_size
+        and int(recorded_mtime_ns) // 1000 == stat.st_mtime_ns // 1000
+    )
+
+
 def is_processed_file(filepath: Path) -> bool:
     """
     判断文件是否为处理产物（非原始下载文件）

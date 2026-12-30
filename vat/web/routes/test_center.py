@@ -67,6 +67,13 @@ def _submit_test_center_job(task_params: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+async def _save(action, content):
+    try:
+        return await run_in_threadpool(action, content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/llm/targets")
 async def list_llm_targets():
     return await run_in_threadpool(test_center_service.list_llm_targets)
@@ -139,12 +146,12 @@ async def get_upload_config():
 
 @router.post("/config/main")
 async def save_main_config(body: SaveConfigRequest):
-    return await run_in_threadpool(test_center_service.save_main_config_text, body.content)
+    return await _save(test_center_service.save_main_config_text, body.content)
 
 
 @router.post("/config/main/form")
 async def save_main_config_form(body: SaveConfigFormRequest):
-    return await run_in_threadpool(test_center_service.save_main_config_form_data, body.updates)
+    return await _save(test_center_service.save_main_config_form_data, body.updates)
 
 
 @router.post("/config/upload")

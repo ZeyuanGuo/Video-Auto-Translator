@@ -8,7 +8,7 @@
 - 多 GPU：per-GPU worker 进程模型
   - 每个 GPU 一个持久 worker 进程，模型只加载一次
   - 所有 chunk 放入共享队列，worker 自行取任务（天然负载均衡）
-  - worker 加载模型前检查显存，不足时无限等待（不持有 chunk）
+  - worker 加载模型前检查显存，不足时让主进程换一张更空的卡（不持有 chunk）
   - OOM 时 chunk 重回队列重试，不丢失内容
 """
 
@@ -46,9 +46,13 @@ DEFAULT_CHUNK_CONCURRENCY = 3  # 3个并发
 # 多 GPU worker 常量
 _MEMORY_CHECK_INTERVAL_SEC = 20   # 显存不足时的重试间隔（秒）
 _OOM_MAX_RETRIES = 3              # 单个 chunk OOM 最大重试次数
-_OOM_COOLDOWN_SEC = 10            # OOM 后冷却等待时间（秒）
+_BUSY_GPU_WAIT_SEC = 60           # 一张卡显存不足时最多等多久，之后让主进程换一张更空的卡（秒）
 _WORKER_QUEUE_TIMEOUT_SEC = 2     # worker 从队列取任务的超时时间（秒）
 _EMPTY_CHUNK_MAX_RETRIES = 2     # 空 chunk 结果最大重试次数（重试后仍为空则视为真正无语音）
+
+
+class _GpuBusy(Exception):
+    """这张卡的显存被别的程序占用，需要换一张卡。"""
 
 
 def _get_available_gpu_count() -> int:
@@ -68,7 +72,7 @@ def _get_visible_gpu_ids() -> List[int]:
 
 
 def _select_worker_gpu_ids(gpu_ids: List[int], min_free_memory_mb: int) -> List[int]:
-    """Skip visibly occupied GPUs before spawning long-lived ASR workers.
+    """Skip visibly occupied GPUs before spawning long-lived ASR workers, most free memory first.
 
     A worker still performs its own check because memory can change between
     this probe and model loading. If the probe itself is unavailable, retain
@@ -76,7 +80,7 @@ def _select_worker_gpu_ids(gpu_ids: List[int], min_free_memory_mb: int) -> List[
     fail-safe instead of silently falling back to CPU.
     """
     try:
-        from ..utils.gpu import check_gpu_free_memory
+        from ..utils.gpu import check_gpu_free_memory, get_available_gpus
     except Exception:
         return list(gpu_ids)
 
@@ -88,6 +92,11 @@ def _select_worker_gpu_ids(gpu_ids: List[int], min_free_memory_mb: int) -> List[
         except Exception as exc:
             logger.warning("GPU %s 显存预探测失败，保留 worker: %s", gpu_id, exc)
             return list(gpu_ids)
+    try:  # 音频段数比显卡少时只用排在前面的卡，优先选最空的，少和别的程序抢显存
+        free = {gpu.index: gpu.memory_free_mb for gpu in get_available_gpus()}
+        eligible.sort(key=lambda gpu_id: -free.get(gpu_id, 0))
+    except RuntimeError:
+        pass
     return eligible or list(gpu_ids)
 
 
@@ -103,9 +112,8 @@ def _gpu_worker_loop(
     Per-GPU 持久 worker 函数：在独立进程中运行
     
     每个 GPU 对应一个 worker 进程。worker 加载模型一次后循环处理 chunk。
-    - 先加载模型（显存不足时无限等待），再从队列取 chunk
-    - 等待显存期间不持有 chunk，避免 chunk 被卡住
-    - OOM 时 chunk 重回队列，卸载模型后重新等待显存
+    - 先加载模型，再从队列取 chunk；等待显存期间不持有 chunk
+    - 显存一直不足，或处理时 OOM：chunk 重回队列，发出 released 后退出，由主进程换一张更空的卡
     - 收到 None 哨兵值时退出
     
     Args:
@@ -122,7 +130,6 @@ def _gpu_worker_loop(
     worker_logger.propagate = False
     worker_logger.info(f"Worker GPU {gpu_id} 启动")
     
-    # Bind once before CUDA init; OOM model reloads keep this worker's UUID mask.
     try:
         from ..utils.gpu import set_cuda_visible_devices
         set_cuda_visible_devices(gpu_id)
@@ -146,6 +153,9 @@ def _gpu_worker_loop(
                 asr_model = _load_model_with_memory_check(
                     gpu_id, whisper_kwargs, min_free_memory_mb, worker_logger
                 )
+            except _GpuBusy:
+                result_queue.put({'released': True, 'gpu_id': gpu_id})
+                break
             except Exception as e:
                 worker_logger.error(f"GPU {gpu_id} 模型加载失败: {e}")
                 result_queue.put({
@@ -193,19 +203,16 @@ def _gpu_worker_loop(
         except RuntimeError as e:
             error_msg = str(e).lower()
             if 'out of memory' in error_msg or 'cuda' in error_msg and 'memory' in error_msg:
-                # OOM：清理 CUDA cache，卸载模型，chunk 重回队列
+                # OOM：chunk 重回队列，释放这张卡
                 worker_logger.warning(
                     f"GPU {gpu_id} Chunk {chunk_idx} OOM (重试 {retry_count}/{_OOM_MAX_RETRIES})"
                 )
                 _cleanup_cuda(asr_model, worker_logger)
-                asr_model = None  # 下次循环会重新加载
+                asr_model = None
                 
                 if retry_count < _OOM_MAX_RETRIES:
                     chunk_queue.put((chunk_idx, chunk_file, retry_count + 1))
-                    worker_logger.info(
-                        f"Chunk {chunk_idx} 已放回队列，等待 {_OOM_COOLDOWN_SEC}s 后继续"
-                    )
-                    time.sleep(_OOM_COOLDOWN_SEC)
+                    worker_logger.info(f"Chunk {chunk_idx} 已放回队列，让出 GPU {gpu_id}")
                 else:
                     worker_logger.error(
                         f"Chunk {chunk_idx} 达到最大重试次数 {_OOM_MAX_RETRIES}，标记为失败"
@@ -215,6 +222,8 @@ def _gpu_worker_loop(
                         'segments': [],
                         'error': f"OOM after {_OOM_MAX_RETRIES} retries: {e}",
                     })
+                result_queue.put({'released': True, 'gpu_id': gpu_id})
+                break
             else:
                 # 其他 RuntimeError
                 worker_logger.error(f"GPU {gpu_id} Chunk {chunk_idx} 转录失败: {e}")
@@ -244,7 +253,7 @@ def _load_model_with_memory_check(
     worker_logger,
 ):
     """
-    在加载模型前检查 GPU 显存，显存不足时无限等待直到满足条件。
+    在加载模型前检查 GPU 显存，显存不足时等待，超过 _BUSY_GPU_WAIT_SEC 抛出 _GpuBusy。
     
     此函数在取 chunk 之前调用，worker 此时不持有任何 chunk，
     因此等待期间不会阻塞其他 worker 处理队列中的 chunk。
@@ -257,12 +266,14 @@ def _load_model_with_memory_check(
         worker_logger: worker 专属 logger
         
     Returns:
-        加载成功的 WhisperASR 实例（无限等待，永不返回 None）
+        加载成功的 WhisperASR 实例
     """
     from ..utils.gpu import check_gpu_free_memory
     
     waited = 0
     while not check_gpu_free_memory(gpu_id, min_free_memory_mb):
+        if waited >= _BUSY_GPU_WAIT_SEC:
+            raise _GpuBusy(gpu_id)
         worker_logger.info(
             f"GPU {gpu_id} 显存不足 {min_free_memory_mb}MB，"
             f"等待 {_MEMORY_CHECK_INTERVAL_SEC}s... (已等待 {waited}s)"
@@ -366,6 +377,7 @@ class ChunkedASR:
         chunk_length: 每块长度（秒），默认 480 秒（8分钟）
         chunk_overlap: 块之间重叠时长（秒），默认 10 秒
         chunk_concurrency: 并发转录数量，默认 3
+        gpu_count: 可用显卡数量，用处理器识别时为 0；不给出时自动检测
     """
 
     def __init__(
@@ -376,6 +388,7 @@ class ChunkedASR:
         chunk_length: int = DEFAULT_CHUNK_LENGTH_SEC,
         chunk_overlap: int = DEFAULT_CHUNK_OVERLAP_SEC,
         chunk_concurrency: int = DEFAULT_CHUNK_CONCURRENCY,
+        gpu_count: Optional[int] = None,
     ):
         self.asr_class = asr_class
         self.audio_path = audio_path
@@ -383,6 +396,13 @@ class ChunkedASR:
         self.chunk_length_ms = chunk_length * MS_PER_SECOND
         self.chunk_overlap_ms = chunk_overlap * MS_PER_SECOND
         self.chunk_concurrency = chunk_concurrency
+        self._gpu_count = gpu_count
+
+    @property
+    def gpu_count(self) -> int:
+        if self._gpu_count is None:
+            self._gpu_count = _get_available_gpu_count()
+        return self._gpu_count
 
     def run(self, callback: Optional[Callable[[int, str], None]] = None) -> ASRData:
         """执行分块转录
@@ -398,7 +418,7 @@ class ChunkedASR:
 
         # 2. 如果只有一块且是单 GPU，直接创建单个 ASR 实例转录
         #    多 GPU 模式下即使只有一块也必须走 worker 进程，避免主进程加载模型
-        gpu_count = _get_available_gpu_count()
+        gpu_count = self.gpu_count
         if len(chunks) == 1 and gpu_count <= 1:
             logger.info("音频短于分块长度，直接转录")
             single_asr = self.asr_class(self.audio_path, **self.asr_kwargs)
@@ -479,7 +499,7 @@ class ChunkedASR:
             List[ASRData]: 每个块的转录结果
         """
         total_chunks = len(chunks)
-        gpu_count = _get_available_gpu_count()
+        gpu_count = self.gpu_count
         
         # 决定使用进程池还是线程池
         use_multiprocess = gpu_count > 1
@@ -502,8 +522,8 @@ class ChunkedASR:
         Per-GPU worker 模型：
         - 每个 GPU 启动一个持久 worker 进程，模型只加载一次
         - 所有 chunk 放入共享队列，worker 自行取任务（天然负载均衡）
-        - worker 加载模型前检查 GPU 空闲显存，不足时无限等待（不持有 chunk）
-        - OOM 时 chunk 重回队列重试（最多 _OOM_MAX_RETRIES 次）
+        - 某张卡显存不足或 OOM 时，它的 worker 退出，这里换一张当前最空的卡接着处理；
+          所有卡都忙时一直等到有卡空出来（同一 chunk 最多 OOM _OOM_MAX_RETRIES 次）
         """
         total_chunks = len(chunks)
         results: List[Optional[ASRData]] = [None] * total_chunks
@@ -536,9 +556,8 @@ class ChunkedASR:
                 timeout_seconds=5.0,
             )
             
-            # min_free_memory_mb: 使用 ASR 模型的显存要求（与 whisper_wrapper._resolve_device 一致）
-            # TODO: 应从 config.gpu.min_free_memory_mb 统一传入，而非硬编码
-            min_free_memory_mb = 8000
+            # 与单卡模式使用同一个显存要求（config.gpu.min_free_memory_mb）
+            min_free_memory_mb = whisper_instance.min_free_memory_mb
             
             # 3. 创建共享队列
             ctx = multiprocessing.get_context('spawn')
@@ -572,7 +591,9 @@ class ChunkedASR:
                 f"min_free_memory_mb={min_free_memory_mb}"
             )
             
-            for gpu_id in worker_gpu_ids[:active_gpu_count]:
+            active_gpu_ids = set()
+
+            def start_worker(gpu_id: int):
                 p = ctx.Process(
                     target=_gpu_worker_loop,
                     args=(
@@ -587,6 +608,10 @@ class ChunkedASR:
                 )
                 p.start()
                 workers.append(p)
+                active_gpu_ids.add(gpu_id)
+
+            for gpu_id in worker_gpu_ids[:active_gpu_count]:
+                start_worker(gpu_id)
             
             # 5. 收集结果（含空 chunk 自动重试）
             # empty_retry_count[chunk_idx] 记录该 chunk 已因空结果重试的次数
@@ -618,6 +643,17 @@ class ChunkedASR:
                     gpu_id = result.get('gpu_id', '?')
                     logger.error(f"GPU {gpu_id} 初始化失败，提前终止分块 ASR: {error}")
                     raise RuntimeError(error)
+
+                if result.get('released'):
+                    active_gpu_ids.discard(result['gpu_id'])
+                    idle_gpu_ids = [g for g in visible_gpu_ids if g not in active_gpu_ids]
+                    next_gpu_id = _select_worker_gpu_ids(idle_gpu_ids, min_free_memory_mb)[0]
+                    logger.info(
+                        f"GPU {result['gpu_id']} 显存不足，"
+                        + ("继续等待" if next_gpu_id == result['gpu_id'] else f"改用 GPU {next_gpu_id}")
+                    )
+                    start_worker(next_gpu_id)
+                    continue
 
                 idx = result['chunk_idx']
                 received_results += 1
@@ -679,8 +715,7 @@ class ChunkedASR:
             if missing_chunks:
                 raise RuntimeError(
                     f"多 GPU 转录不完整: {len(missing_chunks)} 个 chunk 未收到结果 "
-                    f"(chunk 索引: {missing_chunks})。"
-                    f"可能原因: 所有 worker 显存等待超时退出"
+                    f"(chunk 索引: {missing_chunks})，识别进程异常退出"
                 )
             if failed_chunks:
                 raise RuntimeError(

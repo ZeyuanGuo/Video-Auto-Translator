@@ -1,0 +1,21 @@
+# 用 ./start.sh 启动，它会自动判断能不能用显卡。
+name: vat
+services:
+  vat:
+    image: vat-easy
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    init: true
+    restart: unless-stopped
+    environment:
+      VAT_LISTEN: ${VAT_LISTEN:-127.0.0.1}
+      VAT_WEB_PASSWORD: ${VAT_WEB_PASSWORD:-}
+    ports:
+      # 默认只能在这台电脑上打开。要让局域网里的其它电脑也能用，启动时设置 VAT_LISTEN=0.0.0.0 和
+      # 访问密码 VAT_WEB_PASSWORD。密码在网络上没有加密，不要开放到公网。
+      - "${VAT_LISTEN:-127.0.0.1}:${VAT_PORT:-8094}:8094"
+    volumes:
+      - data:/data
+volumes:
+  data:

@@ -4,15 +4,16 @@ Bilibili 业务层 workflow。
 这些流程跨越 DB、模板渲染和远端 API，不应继续留在 uploader adapter 文件中。
 """
 import json
-import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
+from vat import db_engine
 from vat.services.playlist_service import PlaylistService
 from vat.models import TaskStep, TaskStatus
 from vat.uploaders.template import render_upload_metadata
+from vat.utils.file_ops import matches_recorded_file
 from vat.utils.logger import setup_logger
 
 if TYPE_CHECKING:
@@ -22,24 +23,29 @@ if TYPE_CHECKING:
 logger = setup_logger("bilibili_workflows")
 
 
-def _find_video_id_by_aid(db: Any, aid: int) -> Optional[str]:
+def find_video_by_aid(db: Any, aid: int) -> Tuple[Optional[str], Dict[str, Any]]:
+    """按稿件号找到视频，返回视频 ID 和 metadata；没有时返回 (None, {})。"""
     db_path = getattr(db, "db_path", None)
     if not isinstance(db_path, (str, Path)):
-        return None
+        return None, {}
 
-    conn = sqlite3.connect(str(db_path))
-    c = conn.cursor()
-    c.execute("SELECT id, metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
-    rows = c.fetchall()
-    conn.close()
+    conn = db_engine.connect(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     for (vid, meta_str) in rows:
-        if not meta_str:
-            continue
         meta = json.loads(meta_str)
         if str(meta.get('bilibili_aid')) == str(aid):
-            return vid
-    return None
+            return vid, meta
+    return None, {}
+
+
+def _find_video_id_by_aid(db: Any, aid: int) -> Optional[str]:
+    return find_video_by_aid(db, aid)[0]
 
 
 def _update_bilibili_op_state(
@@ -56,9 +62,7 @@ def _update_bilibili_op_state(
     if not video:
         return
 
-    metadata = dict(video.metadata or {})
-    ops = dict(metadata.get("bilibili_ops", {}))
-    op_data = dict(ops.get(op_name, {}))
+    op_data = dict(((video.metadata or {}).get("bilibili_ops") or {}).get(op_name) or {})
     op_data.update(extra)
     op_data["state"] = state
     if last_successful_state:
@@ -66,9 +70,7 @@ def _update_bilibili_op_state(
     if last_error:
         op_data["last_error"] = last_error
     op_data["updated_at"] = datetime.now().isoformat()
-    ops[op_name] = op_data
-    metadata["bilibili_ops"] = ops
-    db.update_video(video_id, metadata=metadata)
+    db.patch_metadata(video_id, {"bilibili_ops": {op_name: op_data}})
 
 
 def _find_playlist_id_by_season_id(db: Any, season_id: int) -> Optional[str]:
@@ -183,9 +185,7 @@ def season_sync(db, uploader: "BilibiliUploader", playlist_id: str) -> Dict[str,
                 add_result = uploader.add_to_season(aid, season_id)
                 if add_result:
                     result['success'] += 1
-                    updated_meta = dict(video.metadata or {})
-                    updated_meta['bilibili_season_added'] = True
-                    db.update_video(video.id, metadata=updated_meta)
+                    db.patch_metadata(video.id, {'bilibili_season_added': True})
                     logger.info(f"✓ {video.title or video.id} -> 合集 {season_id}")
                 else:
                     result['failed'] += 1
@@ -264,9 +264,7 @@ def season_sync(db, uploader: "BilibiliUploader", playlist_id: str) -> Dict[str,
                             logger.info(f"  ✓ 重新添加成功: {title}")
                         else:
                             desync_failed += 1
-                            updated_meta = dict(meta)
-                            updated_meta['bilibili_season_added'] = False
-                            db.update_video(v.id, metadata=updated_meta)
+                            db.patch_metadata(v.id, {'bilibili_season_added': False})
                             logger.error(f"  ✗ 重新添加失败: {title}（已修正 DB 标记为 False）")
                         time.sleep(3)
         except Exception as e:
@@ -321,21 +319,7 @@ def resync_video_info(
     _cb = callback or (lambda msg: None)
     result = {'success': False, 'title': '', 'message': ''}
 
-    conn = sqlite3.connect(str(db.db_path))
-    c = conn.cursor()
-    c.execute("SELECT id, metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
-    rows = c.fetchall()
-    conn.close()
-
-    video_id = None
-    for (vid, meta_str) in rows:
-        if not meta_str:
-            continue
-        meta = json.loads(meta_str)
-        if str(meta.get('bilibili_aid')) == str(aid):
-            video_id = vid
-            break
-
+    video_id = _find_video_id_by_aid(db, aid)
     if not video_id:
         result['message'] = f'DB 中未找到 av{aid} 对应的视频记录'
         _cb(result['message'])
@@ -529,11 +513,9 @@ def replace_video_with_recovery(
     new_video_stat = new_video.stat() if new_video.exists() else None
     existing_video = db.get_video(video_id)
     existing_op = ((existing_video.metadata or {}).get("bilibili_ops") or {}).get("replace_video") or {}
-    same_input = bool(
-        new_video_stat
-        and existing_op.get("new_video_path") == str(new_video)
-        and existing_op.get("new_video_size") == new_video_stat.st_size
-        and existing_op.get("new_video_mtime_ns") == new_video_stat.st_mtime_ns
+    same_input = new_video_stat is not None and matches_recorded_file(
+        new_video, existing_op.get("new_video_path"),
+        existing_op.get("new_video_size"), existing_op.get("new_video_mtime_ns"),
     )
     if same_input and existing_op.get("state") == "verified":
         # replace_video 是上传阶段的另一条成功路径；保持任务表与远端稿件状态一致。

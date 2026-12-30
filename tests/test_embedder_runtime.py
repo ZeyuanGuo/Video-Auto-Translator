@@ -851,9 +851,10 @@ class TestFFmpegWrapperSoftEmbedContracts:
         audio = tmp_path / "audio.wav"
         video.write_bytes(b"00")
 
-        def fake_run(cmd, capture_output, text, check):
-            audio.write_bytes(b"11")
-            return SimpleNamespace(returncode=0)
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"11")
+            return SimpleNamespace(returncode=0, stdout="{}")
 
         monkeypatch.setattr("subprocess.run", fake_run)
 
@@ -869,7 +870,9 @@ class TestFFmpegWrapperSoftEmbedContracts:
         class _CalledProcessError(Exception):
             stderr = "failed"
 
-        def fake_run(cmd, capture_output, text, check):
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "ffprobe":
+                return SimpleNamespace(returncode=0, stdout="{}")
             raise subprocess.CalledProcessError(returncode=1, cmd=cmd, stderr="failed")
 
         monkeypatch.setattr("subprocess.run", fake_run)
@@ -3657,10 +3660,10 @@ class TestFFmpegWrapperMaskViolationPlanning:
 
         assert vf == (
             "drawbox=x=0:y=0:w=1280:h=720:color=black:t=fill:enable='between(t,8.5,13.5)',"
-            "drawtext=text='违规\\:\\'片段\\'\\:说明':fontfile='/fonts/Noto CJK\\:Bold\\'s.otf':fontsize=24:fontcolor=white"
+            "drawtext=text='违规\\:\\'\\''片段\\'\\''\\:说明':expansion=none:fontfile='/fonts/Noto CJK\\:Bold\\'\\''s.otf':fontsize=24:fontcolor=white"
             ":x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,8.5,13.5)',"
             "drawbox=x=0:y=0:w=1280:h=720:color=black:t=fill:enable='between(t,20.0,25.0)',"
-            "drawtext=text='违规\\:\\'片段\\'\\:说明':fontfile='/fonts/Noto CJK\\:Bold\\'s.otf':fontsize=24:fontcolor=white"
+            "drawtext=text='违规\\:\\'\\''片段\\'\\''\\:说明':expansion=none:fontfile='/fonts/Noto CJK\\:Bold\\'\\''s.otf':fontsize=24:fontcolor=white"
             ":x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,20.0,25.0)'"
         )
         assert af == (

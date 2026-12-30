@@ -241,6 +241,7 @@ class TestProcessStageContracts:
         fake_db.get_video.return_value = SimpleNamespace(id="v1", title="title-v1")
         observed = {}
 
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         monkeypatch.setattr("vat.cli.commands.get_config", lambda path: config)
         monkeypatch.setattr("vat.cli.commands.get_logger", lambda: MagicMock())
         monkeypatch.setattr("vat.cli.commands.Database", lambda *args, **kwargs: fake_db)

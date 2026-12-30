@@ -705,6 +705,7 @@ class TestFixViolationHelpers:
             violation_ranges=[(100, 110), (600, 605)],
             mask_text="此处内容因平台合规要求已被遮罩",
             margin_sec=2.0,
+            allow_cpu_fallback=False,
         )
     @patch.object(BilibiliUploader, 'get_rejected_videos')
     def test_fix_violation_uses_submit_helper(self, mock_rejected, tmp_path):

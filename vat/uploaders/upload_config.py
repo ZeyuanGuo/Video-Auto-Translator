@@ -10,11 +10,12 @@ from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field, asdict
 
 from vat.utils.logger import setup_logger
+from vat.utils.user_files import user_file
 
 logger = setup_logger("upload_config")
 
 # 默认配置文件路径
-DEFAULT_CONFIG_PATH = Path(__file__).parent.parent.parent / "config" / "upload.yaml"
+DEFAULT_CONFIG_PATH = user_file("config/upload.yaml")
 
 
 @dataclass

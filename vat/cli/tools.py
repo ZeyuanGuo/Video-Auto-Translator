@@ -83,9 +83,7 @@ def _get_playlist_service(config, db):
 
 def _load_web_job_video_ids(db, job_id: str):
     """从 web_jobs 记录读取视频 ID 列表。"""
-    import sqlite3
-
-    with sqlite3.connect(str(db.db_path)) as conn:
+    with db.get_connection() as conn:
         row = conn.execute(
             "SELECT video_ids FROM web_jobs WHERE job_id = ?",
             (job_id,),
@@ -98,6 +96,7 @@ def _load_web_job_video_ids(db, job_id: str):
 def _collect_replace_video_candidates(db, *, job_id=None, video_ids=None, limit=0, skip_verified=False):
     """收集可执行 B站稿件视频文件替换的候选项。"""
     from ..models import TaskStep, TaskStatus
+    from ..utils.file_ops import matches_recorded_file
 
     selected_ids = []
     if job_id:
@@ -133,14 +132,16 @@ def _collect_replace_video_candidates(db, *, job_id=None, video_ids=None, limit=
             skipped.append({"video_id": video_id, "reason": "missing_or_empty_final_mp4"})
             continue
 
-        final_stat = final_video.stat()
         if skip_verified:
             replace_op = dict((metadata.get("bilibili_ops") or {}).get("replace_video") or {})
             if (
                 replace_op.get("state") == "verified"
-                and replace_op.get("new_video_path") == str(final_video)
-                and replace_op.get("new_video_size") == final_stat.st_size
-                and replace_op.get("new_video_mtime_ns") == final_stat.st_mtime_ns
+                and matches_recorded_file(
+                    final_video,
+                    replace_op.get("new_video_path"),
+                    replace_op.get("new_video_size"),
+                    replace_op.get("new_video_mtime_ns"),
+                )
             ):
                 skipped.append({"video_id": video_id, "reason": "already_verified_current_final_mp4"})
                 continue
@@ -392,8 +393,8 @@ def _post_fix_actions(db, uploader, config, aid: int):
     1. resync_video_info: 从 DB 和模板重新渲染 title/desc/tags/tid 并更新到 B站
     2. add_to_season: 如果配置了目标合集且尚未添加，则添加到合集
     """
-    import json, sqlite3
-    from ..services.bilibili_workflows import resync_video_info
+    import json
+    from ..services.bilibili_workflows import find_video_by_aid, resync_video_info
     logger = get_logger()
     
     # Step 1: 重新渲染元信息并同步到 B站
@@ -407,35 +408,25 @@ def _post_fix_actions(db, uploader, config, aid: int):
     
     # Step 2: 添加到合集
     try:
-        conn = sqlite3.connect(str(db.db_path))
-        c = conn.cursor()
-        c.execute("SELECT id, metadata FROM videos WHERE metadata LIKE ?", (f'%{aid}%',))
-        rows = c.fetchall()
-        conn.close()
-
-        for (video_id, meta_str) in rows:
-            if not meta_str:
-                continue
-            meta = json.loads(meta_str)
-            if str(meta.get('bilibili_aid')) != str(aid):
-                continue
-            season_id = meta.get('bilibili_target_season_id')
-            if not season_id:
-                _emit(f"av{aid} 未配置目标合集，跳过 add-to-season")
-                return
-            if meta.get('bilibili_season_added'):
-                _emit(f"av{aid} 已在合集 {season_id} 中，跳过")
-                return
-            _emit(f"尝试将 av{aid} 添加到合集 {season_id}...")
-            ok = uploader.add_to_season(aid, int(season_id))
-            if ok:
-                meta['bilibili_season_added'] = True
-                db.update_video(video_id, metadata=meta)
-                _emit(f"  已添加到合集 {season_id}")
-            else:
-                _emit(f"  添加到合集失败（不影响修复结果）")
+        video_id, meta = find_video_by_aid(db, aid)
+        if not video_id:
+            _emit(f"DB 中未找到 av{aid} 对应的视频记录，跳过 add-to-season")
             return
-        _emit(f"DB 中未找到 av{aid} 对应的视频记录，跳过 add-to-season")
+        season_id = meta.get('bilibili_target_season_id')
+        if not season_id:
+            _emit(f"av{aid} 未配置目标合集，跳过 add-to-season")
+            return
+        if meta.get('bilibili_season_added'):
+            _emit(f"av{aid} 已在合集 {season_id} 中，跳过")
+            return
+        _emit(f"尝试将 av{aid} 添加到合集 {season_id}...")
+        ok = uploader.add_to_season(aid, int(season_id))
+        if ok:
+            db.patch_metadata(video_id, {'bilibili_season_added': True})
+            _emit(f"  已添加到合集 {season_id}")
+        else:
+            _emit(f"  添加到合集失败（不影响修复结果）")
+        return
     except Exception as e:
         logger.warning(f"add-to-season 异常（不影响修复结果）: {e}")
 
@@ -539,7 +530,7 @@ def tools_retranslate_playlist(ctx, playlist):
     config, db = _get_config_and_db(ctx)
 
     try:
-        service = PlaylistService(db)
+        service = PlaylistService(db, config)
         pl = service.get_playlist(playlist)
         if not pl:
             _failed(f"Playlist 不存在: {playlist}")
@@ -572,7 +563,7 @@ def tools_upload_sync(ctx, playlist, retry_delay):
     config, db = _get_config_and_db(ctx)
 
     try:
-        service = PlaylistService(db)
+        service = PlaylistService(db, config)
         pl = service.get_playlist(playlist)
         if not pl:
             _failed(f"Playlist 不存在: {playlist}")
@@ -635,7 +626,7 @@ def tools_update_info(ctx, playlist, dry_run):
     config, db = _get_config_and_db(ctx)
 
     try:
-        service = PlaylistService(db)
+        service = PlaylistService(db, config)
         pl = service.get_playlist(playlist)
         if not pl:
             _failed(f"Playlist 不存在: {playlist}")
@@ -925,7 +916,7 @@ def tools_sync_db(ctx, season, playlist, dry_run):
     config, db = _get_config_and_db(ctx)
 
     try:
-        service = PlaylistService(db)
+        service = PlaylistService(db, config)
         pl = service.get_playlist(playlist)
         if not pl:
             _failed(f"Playlist 不存在: {playlist}")
@@ -995,12 +986,12 @@ def tools_sync_db(ctx, season, playlist, dry_run):
         # 写入 DB
         updated = 0
         for ep, v, method in matched:
-            meta = v.metadata or {}
-            meta['bilibili_aid'] = ep.get('aid')
-            meta['bilibili_bvid'] = ep.get('bvid', '')
-            meta['bilibili_target_season_id'] = season
-            meta['bilibili_season_added'] = True
-            db.update_video(v.id, metadata=meta)
+            db.patch_metadata(v.id, {
+                'bilibili_aid': ep.get('aid'),
+                'bilibili_bvid': ep.get('bvid', ''),
+                'bilibili_target_season_id': season,
+                'bilibili_season_added': True,
+            })
             updated += 1
 
         _progress(100)

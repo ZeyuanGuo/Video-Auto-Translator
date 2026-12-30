@@ -32,8 +32,11 @@ def test_plan_uses_frame_count_and_distributes_repeated_gpu_workers():
     assert windows[-1].end == pytest.approx(301 * 1001 / 30000)
 
 
-def test_chunk_command_preserves_subtitle_clock_and_caps_actual_frames(tmp_path):
+def test_chunk_command_preserves_subtitle_clock_and_caps_actual_frames(tmp_path, monkeypatch):
     from vat.embedder.chunked import _make_video_only_command
+
+    # 只检查命令内容，不要求运行测试的机器有显卡
+    monkeypatch.setattr(FFmpegWrapper, "_resolve_ffmpeg_gpu_id", lambda self, gpu_id: gpu_id)
 
     wrapper = FFmpegWrapper()
     window = plan_chunk_windows(301, Fraction(30000, 1001), [0, 2])[1]

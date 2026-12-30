@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import tempfile
 import shutil
 import subprocess
 import threading
@@ -1523,6 +1524,115 @@ class TestDownloadPathResilience:
         assert calls[0].get("cookiefile")
         assert "cookiefile" not in calls[1]
         assert "extractor_args" not in calls[1]
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_refused_cookies_are_dropped_on_the_same_route_and_bot_check_changes_route(
+            self, monkeypatch, tmp_path, raises):
+        """2026-12-30 实测：cookie 过期后媒体一律 403，不带 cookie 正常；另一条线路则要求登录验证。"""
+        cookiefile = tmp_path / "cookies.txt"
+        cookiefile.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                self.opts = opts
+                calls.append((opts["proxy"], bool(opts.get("cookiefile"))))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                if self.opts.get("cookiefile"):
+                    error = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+                elif self.opts["proxy"] == "http://first:1":
+                    error = "ERROR: [youtube] x: Sign in to confirm you’re not a bot."
+                else:
+                    return 0
+                if raises:
+                    raise RuntimeError(error)
+                self.opts["logger"].error(error)
+                return 1
+
+        monkeypatch.setattr("vat.downloaders.youtube.YoutubeDL", FakeYoutubeDL)
+        downloader = YouTubeDownloader(proxy="http://first:1", cookies_file=str(cookiefile),
+                                       proxy_candidates=["http://first:1", "http://second:2"])
+        downloader._download_with_retry(
+            "https://www.youtube.com/watch?v=test12345678", downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert calls == [("http://first:1", True), ("http://first:1", False),
+                         ("http://second:2", True), ("http://second:2", False)]
+
+    @pytest.mark.parametrize("really_gone", [False, True])
+    def test_unavailable_with_expired_cookies_is_confirmed_without_them(self, monkeypatch, tmp_path, really_gone):
+        """2026-12-30 实测：cookie 过期后，正常视频也会得到 Video unavailable，不能据此标记为不可用。"""
+        cookiefile = tmp_path / "cookies.txt"
+        cookiefile.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        used = []
+
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                self.cookies = bool(opts.get("cookiefile"))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download):
+                used.append(self.cookies)
+                if self.cookies or really_gone:
+                    raise RuntimeError("ERROR: [youtube] x: Video unavailable")
+                return {"id": "test12345678", "title": "t", "duration": 10}
+
+        monkeypatch.setattr("vat.downloaders.youtube.YoutubeDL", FakeYoutubeDL)
+        downloader = YouTubeDownloader(proxy="http://first:1", cookies_file=str(cookiefile),
+                                       proxy_candidates=["http://first:1", "http://second:2"])
+        url = "https://www.youtube.com/watch?v=test12345678"
+        assert downloader.get_video_info(url).status == ("unavailable" if really_gone else "ok")
+        assert used == [True, False]
+        if really_gone:
+            with pytest.raises(RuntimeError, match="无法获取视频信息.*Video unavailable"):
+                downloader._extract_info_with_retry(url, downloader._get_ydl_opts(tmp_path))
+        else:
+            assert downloader._extract_info_with_retry(url, downloader._get_ydl_opts(tmp_path))["title"] == "t"
+        assert used == [True, False] * 2
+        assert not list(Path(tempfile.gettempdir()).glob("vat-yt-cookie-*"))
+
+    def test_valid_cookies_are_used_again_on_the_next_route(self, monkeypatch, tmp_path):
+        """第一条线路的出口被拒绝，视频又必须登录才能下载：换线路后要重新带上 cookie。"""
+        cookiefile = tmp_path / "cookies.txt"
+        cookiefile.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                self.opts = opts
+                calls.append((opts["proxy"], bool(opts.get("cookiefile")), bool(opts.get("extractor_args"))))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                if self.opts["proxy"] == "http://first:1":
+                    raise RuntimeError("HTTP Error 403: Forbidden")
+                if not self.opts.get("cookiefile"):
+                    raise RuntimeError("Sign in to confirm your age")
+                return 0
+
+        monkeypatch.setattr("vat.downloaders.youtube.YoutubeDL", FakeYoutubeDL)
+        downloader = YouTubeDownloader(proxy="http://first:1", cookies_file=str(cookiefile),
+                                       proxy_candidates=["http://first:1", "http://second:2"])
+        options = downloader._get_ydl_opts(tmp_path)
+        account = bool(options.get("extractor_args"))
+        downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678", options, "test12345678")
+        assert calls == [("http://first:1", True, account), ("http://first:1", False, False),
+                         ("http://second:2", True, account)]
 
     def test_download_with_retry_empty_file_alone_does_not_rotate(self, monkeypatch, tmp_path):
         calls = []

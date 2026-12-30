@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Optional, Tuple
 
+from ..storage import Storage
 from ..uploaders.bilibili import BilibiliUploader
 
 _YOUTUBE_URL_RE = re.compile(r"youtube\.com/watch\?v=([a-zA-Z0-9_-]+)")
@@ -30,6 +31,8 @@ def build_bilibili_uploader(
             1,
         ),
     }
+    if hasattr(config, "gpu"):
+        kwargs["allow_cpu_fallback"] = config.gpu.allow_cpu_fallback
     if hasattr(config, "get_stage_proxy_for_client"):
         kwargs["proxy"] = config.get_stage_proxy_for_client("uploader")
     if with_upload_params:
@@ -53,9 +56,8 @@ def resolve_video_file(video, config) -> Optional[Path]:
     candidates = []
     if getattr(video, "output_dir", None):
         candidates.extend(Path(video.output_dir) / f"final.{ext}" for ext in extensions)
-    vid_dir = Path(config.storage.output_dir) / video.id
+    vid_dir = Storage.at(config.storage.output_dir).video_dir(video.id)
     candidates.extend(vid_dir / f"final.{ext}" for ext in extensions)
-    candidates.append(vid_dir / f"{video.id}.mp4")
 
     for candidate in candidates:
         if candidate.exists():
@@ -98,14 +100,14 @@ def find_local_video_for_aid(aid: int, config, db, uploader) -> Optional[Path]:
                     return path
 
     if yt_video_id:
-        vid_dir = Path(config.storage.output_dir) / yt_video_id
+        vid_dir = Storage.at(config.storage.output_dir).video_dir(yt_video_id)
         configured_ext = str(
             getattr(getattr(config, "embedder", None), "output_container", "mp4")
             or "mp4"
         ).lstrip(".")
         names = [f"final.{configured_ext}"] + [
             f"final.{ext}" for ext in ("mp4", "mkv", "webm") if ext != configured_ext
-        ] + [f"{yt_video_id}.mp4"]
+        ]
         for name in names:
             candidate = vid_dir / name
             if candidate.exists():

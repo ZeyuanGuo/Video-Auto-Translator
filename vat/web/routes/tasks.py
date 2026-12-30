@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from vat.models import expand_stage_group, TaskStatus, TaskStep
-from vat.web.jobs import JobConflictError, JobManager, JobStatus
+from vat.web.jobs import JobConflictError, JobManager, JobStatus, job_log_dir
 from vat.web.deps import get_db, get_web_config, get_web_config_path
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
@@ -28,10 +28,9 @@ def get_job_manager() -> JobManager:
     global _job_manager
     if _job_manager is None:
         config = get_web_config()
-        log_dir = Path(config.storage.database_path).parent / "job_logs"
         _job_manager = JobManager(
             config.storage.database_path,
-            str(log_dir),
+            str(job_log_dir(config.storage)),
             config_path=get_web_config_path(),
         )
     return _job_manager
@@ -285,15 +284,17 @@ async def get_task(
             if running.step == TaskStep.DOWNLOAD:
                 video = db.get_video(video_id)
                 if video and video.output_dir:
-                    payload["download_activity"] = _live_download_activity(Path(video.output_dir), video_id)
+                    payload["download_activity"] = _live_download_activity(
+                        db.storage.activity_dirs(video_id), video_id
+                    )
             break
     return payload
 
 
-def _live_download_activity(output_dir: Path, video_id: str):
+def _live_download_activity(directories: List[Path], video_id: str):
     """Read transport counters only; a growing partial is not verified media."""
     streams = []
-    for attempt_dir in output_dir.glob(f".{video_id}.live-*"):
+    for attempt_dir in (d for root in directories for d in root.glob(f".{video_id}.live-*")):
         for path in attempt_dir.glob("*.part"):
             try:
                 stat = path.stat()

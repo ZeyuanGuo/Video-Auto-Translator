@@ -1027,6 +1027,34 @@ class TestDownloadStageContracts:
         assert (processor.output_dir / "original.webm").read_bytes() == b"new"
         assert not stale.exists()
 
+    def test_finished_but_unpublished_download_does_not_block_retries(self, tmp_path):
+        """下载完、还没搬进存储就断电：完整文件要重新下载，没下完的分片留着续传。"""
+        processor, _, _ = _make_real_vp(tmp_path)
+        processor.config.downloader.youtube.min_height = 0
+        processor.config.downloader.youtube.require_best_quality = False
+        work = tmp_path / "local" / "v"
+        work.mkdir(parents=True)
+        for name in ("abc.mp4", "abc.f399.mp4", "abc.f251.webm.part"):
+            (work / name).write_bytes(b"old")
+        processor.storage = SimpleNamespace(
+            download_dir=lambda _id: work,
+            publish=lambda source, target, _progress=None: Path(source).replace(target))
+        seen = []
+
+        class _FakeDownloader:
+            guaranteed_fields = {"title"}
+
+            def download(self, _url, output_dir, **_kwargs):
+                seen.extend(sorted(path.name for path in output_dir.iterdir()))
+                (output_dir / "abc.mp4").write_bytes(b"new")
+                return {"video_path": str(output_dir / "abc.mp4"), "title": "t", "metadata": {"duration": 0}, "subtitles": {}}
+
+        processor._downloader = _FakeDownloader()
+        processor._download_thumbnail = lambda *_args, **_kwargs: None
+        assert processor._run_download() is True
+        assert seen == ["abc.f251.webm.part", "abc.f399.mp4"]
+        assert (processor.output_dir / "original.mp4").read_bytes() == b"new"
+
     def test_run_download_rejects_media_shorter_than_source_metadata(self, tmp_path, monkeypatch):
         from vat.pipeline.exceptions import DownloadError
 
@@ -1267,7 +1295,7 @@ class TestDownloadStageContracts:
         (processor.output_dir / "final.mp4").write_bytes(b"video")
         cookie_file = tmp_path / "bilibili.json"
         cookie_file.write_text("{}", encoding="utf-8")
-        config.uploader.bilibili.cookies_file = str(cookie_file)
+        processor.config.uploader.bilibili.cookies_file = str(cookie_file)
 
         from vat.pipeline.exceptions import UploadError
 
@@ -1363,7 +1391,7 @@ class TestDownloadStageContracts:
         (processor.output_dir / "final.mp4").write_bytes(b"video")
         cookie_file = tmp_path / "bilibili.json"
         cookie_file.write_text("{}", encoding="utf-8")
-        config.uploader.bilibili.cookies_file = str(cookie_file)
+        processor.config.uploader.bilibili.cookies_file = str(cookie_file)
 
         from PIL import Image
         import io

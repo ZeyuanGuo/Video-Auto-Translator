@@ -3,6 +3,7 @@ utils/gpu.py 单元测试
 
 测试 GPU 设备解析、最佳 GPU 选择（全部通过 mock 避免真实 GPU 依赖）。
 """
+import os
 import subprocess
 from unittest.mock import Mock, patch
 
@@ -345,6 +346,29 @@ class TestGpuVisibility:
 
         assert select_best_gpu(min_free_memory_mb=8000) == 3
 
+    @patch('vat.utils.gpu.get_visible_gpu_ids', return_value=[0, 1])
+    @patch('vat.utils.gpu.get_available_gpus')
+    def test_busy_cards_are_waited_for_instead_of_failing(self, mock_gpus, mock_visible, monkeypatch):
+        cards = [_gpu(0, 3000, 21000, 24000), _gpu(1, 5000, 19000, 24000)]
+        mock_gpus.side_effect = lambda: list(cards)
+        pauses = []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            if len(pauses) == 3:
+                cards[1] = _gpu(1, 20000, 4000, 24000)
+
+        monkeypatch.setattr('vat.utils.gpu.time.sleep', pause)
+        with pytest.raises(RuntimeError, match='没有满足条件'):
+            resolve_gpu_device('auto', min_free_memory_mb=8000)
+        assert resolve_gpu_device('auto', min_free_memory_mb=8000, wait_if_busy=True) == ('cuda', 1)
+        assert len(pauses) == 3
+        # 显存总量就不够的显卡等多久也没用；可以改用处理器时也不等
+        with pytest.raises(RuntimeError, match='没有满足条件'):
+            resolve_gpu_device('auto', min_free_memory_mb=30000, wait_if_busy=True)
+        assert resolve_gpu_device('auto', True, 30000) == ('cpu', None)
+        assert len(pauses) == 3
+
 
 class TestCudaDriverDiscovery:
 
@@ -372,6 +396,23 @@ class TestCudaDriverDiscovery:
 
         with pytest.raises(RuntimeError, match='cuInit.*error=100'):
             gpu_module._get_cuda_device_uuids()
+
+    @pytest.mark.parametrize('mask, left', [(None, 'GPU-c'), ('0,2', '2'), ('GPU-a,GPU-c', 'GPU-c')])
+    def test_one_broken_card_does_not_disable_the_others(self, monkeypatch, mask, left):
+        """4090 上实际出现过：一张卡掉线后，两张还能查询的卡也不能用，整机 cuInit 返回 3。"""
+        monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+        if mask:
+            monkeypatch.setenv('CUDA_VISIBLE_DEVICES', mask)
+        cards = [Mock(uuid='GPU-a'), Mock(uuid='GPU-b'), Mock(uuid='GPU-c')]
+        monkeypatch.setattr(gpu_module, 'get_available_gpus', lambda: cards)
+        monkeypatch.setattr(gpu_module, 'cuda_usable', lambda card: card in ('GPU-c', '2'))
+        driver = Mock()
+        driver.cuInit.side_effect = lambda _flags: 0 if os.environ.get('CUDA_VISIBLE_DEVICES') == left else 3
+        driver.cuDeviceGetCount.return_value = 0
+        monkeypatch.setattr(gpu_module, '_load_cuda_driver', lambda: driver)
+
+        assert gpu_module._get_cuda_device_uuids() == []
+        assert os.environ['CUDA_VISIBLE_DEVICES'] == left
 
     @patch('vat.utils.gpu.ctypes.CDLL')
     def test_driver_uuid_bytes_are_preserved(self, mock_library):

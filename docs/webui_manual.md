@@ -39,7 +39,7 @@ VAT Web UI 是一个基于 FastAPI 的视频处理管理界面，提供以下核
 | 前端模板 | Jinja2 + TailwindCSS + Alpine.js |
 | 实时通信 | SSE (Server-Sent Events) |
 | 任务执行 | 子进程 + CLI (生命周期解耦) |
-| 数据存储 | SQLite (web_jobs 表) |
+| 数据存储 | SQLite 或 PostgreSQL (web_jobs 表) |
 
 ---
 
@@ -56,6 +56,8 @@ uvicorn vat.web.app:app --host 0.0.0.0 --port 13579
 
 # 服务默认运行在 http://localhost:13579
 ```
+
+默认监听所有网卡，同一网络里的其他设备可以用这台机器的 IP 打开。需要密码时，在 `config/config.yaml` 里设置 `web.access_password`（或环境变量 `VAT_WEB_PASSWORD`）；之后浏览器会弹出登录框，用户名随便填，密码填这里设置的值。
 
 ### 2.2 首页导航
 
@@ -90,7 +92,9 @@ vat/web/
 │   ├── prompts.py      # Prompt 管理 API
 │   ├── bilibili.py     # B站管理 API（账号/合集/退回修复/上传配置）
 │   ├── watch.py        # Watch 自动监控 API
-│   └── database.py     # 数据库浏览 API（只读）
+│   ├── database.py     # 数据库浏览 API（只读）
+│   ├── test_center.py  # 测试中心 API（LLM/网络/环境自检、在线修改配置）
+│   └── setup.py        # 家用版的“准备”和“快捷翻译”
 └── templates/          # Jinja2 模板
     ├── base.html           # 基础布局（导航栏）
     ├── index.html          # 视频列表
@@ -103,7 +107,10 @@ vat/web/
     ├── prompts.html        # Prompt 管理
     ├── bilibili.html       # B站管理
     ├── watch.html          # Watch 管理
-    └── database.html       # 数据库浏览
+    ├── database.html       # 数据库浏览
+    ├── test_center.html    # 测试中心
+    ├── start.html          # 家用版：第一次使用时的准备页
+    └── quick.html          # 家用版：快捷翻译
 ```
 
 ### 3.2 任务执行机制
@@ -136,7 +143,7 @@ vat/web/
 **优点**：
 - Web 服务重启不影响正在运行的任务
 - 复用 CLI 逻辑，确保 Web 操作与命令行完全等价
-- 任务状态持久化在 SQLite
+- 任务状态持久化在数据库
 
 **重要行为**：
 
@@ -156,6 +163,10 @@ vat/web/
       - `translator.skip_translate = True`
    3. 各阶段正常执行，内部根据开关自动复制输入到输出
    4. 直通阶段标记为 `SKIPPED`，用户指定阶段标记为 `COMPLETED`
+
+3. **同一个视频不会被处理两遍**：视频已经在别的任务里处理时，网页会直接提示正在处理。命令行、Watch 和其他机器也遵守同一规则，后来的任务会等前一个结束，再跳过已完成的阶段。
+
+4. **中断后接着做**：任务进程被关闭或机器断电后，未完成的阶段会标记为失败，重新运行时从这个阶段继续，已完成的阶段不会重做。
 
 ### 3.3 进度追踪系统
 
@@ -230,7 +241,7 @@ vat/web/
 - 处理进度时间线：7 个阶段的状态和完成时间
 - 对 YouTube 视频会显示「尝试获取信息」按钮；本地文件和直链视频不显示这个入口
 - 翻译信息：翻译标题、优化标题、简介摘要、推荐标签、推荐分区
-- 相关文件列表
+- 输出目录与相关文件列表
 
 **阶段时间线**：
 | 阶段 | 说明 |
@@ -243,7 +254,7 @@ vat/web/
 | 嵌入字幕 | FFmpeg 硬字幕 |
 | 上传 | 上传到 B 站 |
 
-各阶段完成后，使用的模型名会以标签形式显示在阶段名旁边（如 `large-v3`、`gpt-4o-mini`、`kimi-k2.5`、`gemini-3-flash-preview`）。
+各阶段完成后，使用的模型名会以标签形式显示在阶段名旁边（如 `large-v3`、`gpt-6.1-sol`、`gemini-3.8-flash`）。
 
 **操作按钮**：
 - **▶ (执行)**：执行该阶段
@@ -438,7 +449,7 @@ vat/web/
 - 显示所有 watch sessions（运行中/已停止/异常）
 - 每个 session 显示：监控的 Playlist 列表、状态指示灯、运行时长、累计统计（发现新视频数、提交任务数）
 - **新建 Watch**：选择 Playlist + 配置参数（间隔、阶段、GPU、并发数）→ 启动
-- **停止**：发送 SIGTERM 停止运行中的 watch 进程
+- **停止**：通知运行中的 watch 进程停下，已经提交的任务会继续跑完
 
 **会话详情**（`/watch/{session_id}`）：
 - Session 配置参数、启动时间
@@ -450,7 +461,7 @@ vat/web/
 
 ### 4.12 数据库浏览页 (`/database`)
 
-内置的 SQLite 数据库只读浏览器，用于开发调试和数据检查。
+内置的数据库只读浏览器，用于开发调试和数据检查。
 
 **功能**：
 - 左侧显示所有数据表及行数
@@ -574,7 +585,7 @@ vat/web/
 | POST | `/api/watch/start` | 启动 watch session（通过 JobManager 提交） |
 | GET | `/api/watch/sessions` | 列出所有 watch sessions |
 | GET | `/api/watch/sessions/{session_id}` | 获取 session 详情 |
-| POST | `/api/watch/sessions/{session_id}/stop` | 停止运行中的 session（发送 SIGTERM） |
+| POST | `/api/watch/sessions/{session_id}/stop` | 停止运行中的 session |
 | DELETE | `/api/watch/sessions/{session_id}` | 删除已停止的 session 记录 |
 | GET | `/api/watch/sessions/{session_id}/rounds` | 获取轮次历史 |
 
@@ -679,6 +690,8 @@ vat/web/
 
 **常见原因**：
 - 网络问题导致下载失败
+- YouTube cookies 失效（浏览器重新登录后导出，替换 `downloader.youtube.cookies_file` 指向的文件）
+- LLM 接口的模型名已下线或余额不足（在 `/test` 页面逐个检查）
 - GPU 显存不足
 - 视频不可用（已删除/私有）
 
@@ -708,7 +721,15 @@ vat/web/
 - 检查代理配置
 - 稍后重试
 
-### 7.5 文件无法查看
+### 7.5 提示“存储没有连接”
+
+**原因**：成品目录所在的 NAS 或移动硬盘没有挂载，或暂时没有响应。视频文件没有丢失。
+
+**处理方法**：
+- 恢复挂载后刷新页面或重新运行任务
+- 正在运行的任务会自己等待连接恢复，不需要取消
+
+### 7.6 文件无法查看
 
 **可能原因**：
 - 文件类型不支持

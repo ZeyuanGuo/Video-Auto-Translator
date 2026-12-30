@@ -3,7 +3,7 @@ GPU 工具模块
 
 提供 GPU 信息获取和自动选择功能。
 遵循项目 GPU 原则：
-- 默认必须使用 GPU，禁止静默回退 CPU
+- 默认必须使用 GPU，禁止静默回退 CPU；只有配置 gpu.allow_cpu_fallback 打开时才改用处理器
 - 支持自动选择最低显存占用的 GPU
 - 支持指定 GPU 或显式使用 CPU
 """
@@ -13,7 +13,10 @@ import ctypes
 import io
 import os
 import re
+import shutil
 import subprocess
+import sys
+import time
 import uuid
 from dataclasses import dataclass
 from typing import List, Optional, Literal
@@ -42,17 +45,39 @@ class GPUInfo:
         return (self.memory_used_mb / self.memory_total_mb) * 100
 
 
+WINDOWS = os.name == "nt"
+_CUDA_DRIVER = "nvcuda.dll" if WINDOWS else "libcuda.so.1"
+
+
+def _nvidia_smi_path() -> str:
+    """驱动把 nvidia-smi 装在 System32，个别旧驱动装在 NVSMI 目录且不加入 PATH。"""
+    if WINDOWS and not shutil.which("nvidia-smi"):
+        for base, relative in (("SystemRoot", r"System32\nvidia-smi.exe"),
+                               ("ProgramFiles", r"NVIDIA Corporation\NVSMI\nvidia-smi.exe")):
+            candidate = os.path.join(os.environ.get(base, ""), relative)
+            if os.path.isfile(candidate):
+                return candidate
+    return "nvidia-smi"
+
+
+def _load_cuda_driver() -> ctypes.CDLL:
+    try:
+        return ctypes.CDLL(_CUDA_DRIVER)
+    except OSError as exc:
+        raise RuntimeError(f"无法加载 CUDA 驱动: {exc}") from exc
+
+
 def _run_nvidia_smi(arguments: List[str]) -> subprocess.CompletedProcess:
     """Run a bounded NVML query, retaining stdout diagnostics on failure."""
     try:
         return subprocess.run(
-            ['nvidia-smi', *arguments],
+            [_nvidia_smi_path(), *arguments],
             capture_output=True,
             text=True,
             check=False,
             timeout=10
         )
-    except FileNotFoundError as exc:
+    except OSError as exc:
         raise RuntimeError("nvidia-smi 不可用，无法检测 GPU") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("nvidia-smi 执行超时") from exc
@@ -128,12 +153,34 @@ def get_available_gpus() -> List[GPUInfo]:
     return sorted(gpus, key=lambda gpu: gpu.index)
 
 
+def cuda_usable(card: str) -> bool:
+    """在单独的进程里只用这一张卡初始化 CUDA。card 是 CUDA_VISIBLE_DEVICES 中的一项。"""
+    code = f"import ctypes, sys; sys.exit(ctypes.CDLL({_CUDA_DRIVER!r}).cuInit(0) != 0)"
+    try:
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30,
+                              env={**os.environ, "CUDA_VISIBLE_DEVICES": card}).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _hide_unusable_cards() -> bool:
+    """有一张卡故障时，整台机器的 CUDA 都可能初始化失败。
+
+    逐张检查，只留下能用的卡，对本进程和之后启动的子进程生效。返回是否还有可用的卡。
+    """
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cards = mask.split(",") if mask is not None else [gpu.uuid for gpu in get_available_gpus()]
+    usable = [card for card in cards if cuda_usable(card)]
+    if not usable or usable == cards:
+        return False
+    logger.warning("跳过不能使用的显卡: %s", ", ".join(card for card in cards if card not in usable))
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(usable)
+    return True
+
+
 def _get_cuda_device_uuids() -> List[str]:
     """Read CUDA's visible logical order without importing or allocating torch."""
-    try:
-        driver = ctypes.CDLL("libcuda.so.1")
-    except OSError as exc:
-        raise RuntimeError(f"无法加载 CUDA 驱动: {exc}") from exc
+    driver = _load_cuda_driver()
     driver.cuInit.argtypes = [ctypes.c_uint]
     driver.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
     driver.cuDeviceGetUuid.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -142,7 +189,10 @@ def _get_cuda_device_uuids() -> List[str]:
         if result != 0:
             raise RuntimeError(f"CUDA 驱动调用 {operation} 失败: error={result}")
 
-    check_result(driver.cuInit(0), "cuInit")
+    result = driver.cuInit(0)
+    if result != 0 and _hide_unusable_cards():
+        result = driver.cuInit(0)
+    check_result(result, "cuInit")
     count = ctypes.c_int()
     check_result(driver.cuDeviceGetCount(ctypes.byref(count)), "cuDeviceGetCount")
     device_uuids = []
@@ -269,14 +319,34 @@ def is_cuda_available() -> bool:
         return False
 
 
+# 显卡都在忙时，每隔这么久再看一次
+_BUSY_CHECK_INTERVAL_S = 60
+
 # GPU 设备标识符类型
 GPUDevice = Literal["auto", "cpu"] | str  # "auto", "cpu", "cuda:0", "cuda:1", etc.
+
+
+def _wait_for_free_gpu(min_free_memory_mb: int) -> Optional[int]:
+    """显卡都被别的程序占用时一直等到有一张空出来。没有显存足够大的显卡时返回 None。"""
+    try:
+        visible = set(get_visible_gpu_ids())
+        if not any(gpu.index in visible and gpu.memory_total_mb >= min_free_memory_mb for gpu in get_available_gpus()):
+            return None
+    except RuntimeError:
+        return None
+    waited = 0
+    while (gpu_id := select_best_gpu(min_free_memory_mb=min_free_memory_mb)) is None:
+        logger.info(f"显卡都在忙，等到有 {min_free_memory_mb}MB 空闲显存后自动继续（已等待 {waited // 60} 分钟）")
+        time.sleep(_BUSY_CHECK_INTERVAL_S)
+        waited += _BUSY_CHECK_INTERVAL_S
+    return gpu_id
 
 
 def resolve_gpu_device(
     device: GPUDevice,
     allow_cpu_fallback: bool = False,
-    min_free_memory_mb: int = 2000
+    min_free_memory_mb: int = 2000,
+    wait_if_busy: bool = False,
 ) -> tuple[str, Optional[int]]:
     """
     解析 GPU 设备标识符，返回实际使用的设备
@@ -288,6 +358,7 @@ def resolve_gpu_device(
             - "cuda:N": 使用指定 GPU
         allow_cpu_fallback: 是否允许 CPU 回退（默认 False，遵循 GPU 原则）
         min_free_memory_mb: 自动选择时的最小空闲显存要求
+        wait_if_busy: 自动选择时，有显卡但空闲显存都不够，就等它空出来
         
     Returns:
         (device_str, gpu_id) 元组
@@ -298,6 +369,13 @@ def resolve_gpu_device(
         RuntimeError: 如果无法获取 GPU 且不允许 CPU 回退
     """
     device = device.lower().strip()
+
+    if allow_cpu_fallback and device != "cpu":
+        try:
+            return resolve_gpu_device(device, False, min_free_memory_mb)
+        except RuntimeError as exc:
+            logger.warning(f"没有可用的显卡，改用处理器: {exc}")
+            return ("cpu", None)
     
     # 显式 CPU
     if device == "cpu":
@@ -307,19 +385,16 @@ def resolve_gpu_device(
     # 自动选择
     if device == "auto":
         gpu_id = select_best_gpu(min_free_memory_mb=min_free_memory_mb)
+        if gpu_id is None and wait_if_busy:
+            gpu_id = _wait_for_free_gpu(min_free_memory_mb)
         if gpu_id is not None:
             return ("cuda", gpu_id)
         
-        # 没有可用 GPU
-        if allow_cpu_fallback:
-            logger.warning("WARNING: 没有可用 GPU，回退到 CPU 模式")
-            return ("cpu", None)
-        else:
-            raise RuntimeError(
-                "GPU 自动选择失败：没有满足条件的 GPU。"
-                "按 GPU 原则禁止 CPU 回退。"
-                "如需使用 CPU，请显式指定 --cpu 参数。"
-            )
+        raise RuntimeError(
+            "GPU 自动选择失败：没有满足条件的 GPU。"
+            "按 GPU 原则禁止 CPU 回退。"
+            "如需自动改用处理器，请在配置中打开 gpu.allow_cpu_fallback。"
+        )
     
     # 指定 GPU (cuda:N 格式)
     if device.startswith("cuda:"):
@@ -379,10 +454,7 @@ def set_cuda_visible_devices(gpu_id: Optional[int]) -> None:
 
 def _assert_cuda_driver_uninitialized() -> None:
     """Refuse masks that the already-initialized CUDA driver would ignore."""
-    try:
-        driver = ctypes.CDLL("libcuda.so.1")
-    except OSError as exc:
-        raise RuntimeError(f"无法加载 CUDA 驱动: {exc}") from exc
+    driver = _load_cuda_driver()
     driver.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     context = ctypes.c_void_p()
     result = driver.cuCtxGetCurrent(ctypes.byref(context))

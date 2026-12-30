@@ -42,6 +42,12 @@ def get_web_config() -> Config:
     return _config
 
 
+def reload_web_config() -> None:
+    """设置文件改过之后重新读取；数据库连接和任务管理器不受影响。"""
+    global _config
+    _config = load_config(_config_path)
+
+
 def get_web_config_path() -> Optional[str]:
     """获取 Web runtime 当前使用的配置路径。"""
     return _config_path

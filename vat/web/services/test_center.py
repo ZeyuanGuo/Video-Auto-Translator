@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import os
+import re
 import shutil
 import shlex
 import struct
@@ -233,6 +234,81 @@ def _mask_secret(secret: str) -> str:
     return f"{secret[:3]}***{secret[-2:]}"
 
 
+_SECRET_KEY = re.compile(r"(api_?key|token|secret|password|passwd)$", re.IGNORECASE)
+_URL_PASSWORD = re.compile(r"(?<=://)([^/@\s:]*):([^/@\s]+)@")
+_HIDDEN = "***"
+
+
+def _find_secrets(data: Any, prefix: str = "") -> Dict[str, str]:
+    """设置里的密钥和密码：所在位置 → 原值。写成 ${变量名} 的不算，它本身不是密钥。"""
+    found: Dict[str, str] = {}
+    items = data.items() if isinstance(data, dict) else enumerate(data) if isinstance(data, list) else ()
+    for key, value in items:
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, (dict, list)):
+            found.update(_find_secrets(value, path))
+        elif isinstance(value, str) and value and not value.startswith("${") and (
+                _SECRET_KEY.search(str(key)) or _URL_PASSWORD.search(value)):
+            found[path] = value
+    return found
+
+
+def _placeholders(secrets: Dict[str, str]) -> Dict[str, str]:
+    """原值 → 网页上显示的样子。两个密钥的首尾恰好相同时加上序号，保存时才能分清。"""
+    shown: Dict[str, str] = {}
+    for value in dict.fromkeys(secrets.values()):
+        if _URL_PASSWORD.search(value):
+            text = _URL_PASSWORD.sub(rf"\1:{_HIDDEN}@", value)
+        elif len(value) > 12 and re.fullmatch(r"[A-Za-z0-9][\w.-]*", value):
+            text = _mask_secret(value)
+        else:
+            text = f"已保存{_HIDDEN}"
+        repeated = sum(1 for other in shown.values() if other.split("（")[0] == text)
+        shown[value] = f"{text}（{repeated + 1}）" if repeated else text
+    return shown
+
+
+def _swap_values(text: str, changes: Dict[str, str]) -> str:
+    """把 YAML 文本里某些值整个换掉，其余内容、引号和注释不动。"""
+    for old, new in sorted(changes.items(), key=lambda item: -len(item[0])):
+        pattern = rf"""(?m)(?<![^\s"']){re.escape(old)}(?=["']?[ \t]*(?:[,}}\]]|#|$))"""
+        text = re.sub(pattern, lambda _match: new, text)
+    return text
+
+
+def _secrets_or_none(text: str) -> Optional[Dict[str, str]]:
+    """文本里的密钥；换过以后不再是合法 YAML 时返回 None。"""
+    try:
+        return _find_secrets(_load_config_dict_from_text(text))
+    except (yaml.YAMLError, ValueError):
+        return None
+
+
+def _hide_secrets(text: str) -> str:
+    """返回可以发给浏览器的配置文本。"""
+    secrets = _find_secrets(_load_config_dict_from_text(text))
+    shown = _placeholders(secrets)
+    hidden = _swap_values(text, shown)
+    if _secrets_or_none(hidden) != {path: shown[value] for path, value in secrets.items()}:  # 写法特殊、按行换不掉的，按位置改
+        hidden = _render_form_updates_preserving_comments(
+            text, {path: shown[value] for path, value in secrets.items()})
+    return hidden
+
+
+def _restore_secrets(text: str, stored_text: str) -> str:
+    """网页上没有改动过的密钥换回原值。"""
+    shown = _placeholders(_find_secrets(_load_config_dict_from_text(stored_text)))
+    originals = {placeholder: value for value, placeholder in shown.items()}
+    submitted = _find_secrets(_load_config_dict_from_text(text))
+    restored = _swap_values(text, originals)
+    if _secrets_or_none(restored) != {path: originals.get(value, value) for path, value in submitted.items()}:
+        restored = _render_form_updates_preserving_comments(
+            text, {path: originals[value] for path, value in submitted.items() if value in originals})
+    if any(_HIDDEN in value for value in _find_secrets(_load_config_dict_from_text(restored)).values()):
+        raise ValueError("有密钥只填了隐藏后的样子（带 ***）。请刷新页面重新编辑，或者把完整的密钥填进去。")
+    return restored
+
+
 def _infer_type_name(value: Any) -> str:
     if isinstance(value, bool):
         return "bool"
@@ -331,7 +407,7 @@ def get_main_config_editor_state() -> Dict[str, Any]:
     io_paths = _resolve_main_config_io_paths()
     source_path = io_paths["source_path"]
     save_path = io_paths["save_path"]
-    yaml_text = source_path.read_text(encoding="utf-8")
+    yaml_text = _hide_secrets(source_path.read_text(encoding="utf-8"))
     current_config = _load_config_dict_from_text(yaml_text)
     return {
         "path": str(source_path),
@@ -385,6 +461,7 @@ def save_main_config_text(text: str) -> Dict[str, Any]:
     io_paths = _resolve_main_config_io_paths()
     source_path = io_paths["source_path"]
     config_path = io_paths["save_path"]
+    text = _restore_secrets(text, source_path.read_text(encoding="utf-8"))
     parsed = _load_config_dict_from_text(text)
     Config.from_dict(copy.deepcopy(parsed))
     backup = _create_backup(config_path) if config_path.exists() else None
@@ -433,9 +510,14 @@ def save_main_config_form_data(updates: Dict[str, Any]) -> Dict[str, Any]:
     else:
         current = _load_config_dict_from_text(source_path.read_text(encoding="utf-8"))
     source_text = config_path.read_text(encoding="utf-8") if config_path.exists() else source_path.read_text(encoding="utf-8")
-    yaml_text = _render_form_updates_preserving_comments(source_text, updates)
+    secrets = _find_secrets(_load_config_dict_from_text(source_text))
+    shown = _placeholders(secrets)
+    # 没有改动过的密钥提交上来仍是隐藏后的样子，跳过它
+    changed = {path: value for path, value in updates.items() if path not in secrets or value != shown[secrets[path]]}
+    yaml_text = _render_form_updates_preserving_comments(source_text, changed)
     result = save_main_config_text(yaml_text)
-    result["applied_updates"] = updates
+    result["applied_updates"] = {path: _HIDDEN if _find_secrets({path: value}) else value
+                                 for path, value in updates.items()}
     return result
 
 
@@ -1364,7 +1446,7 @@ def _resolve_video_probe_path(video_id: str = "", path: str = "") -> Path:
     video = db.get_video(video_id)
     if not video:
         raise ValueError(f"视频不存在: {video_id}")
-    video_dir = Path(config.storage.output_dir) / video.id
+    video_dir = db.storage.video_dir(video.id)
     candidates = [video_dir / "final.mp4"]
     candidates.extend(video_dir.glob("original.*"))
     candidates.extend(path for path in video_dir.iterdir() if path.is_file() and not path.name.startswith("translated."))
@@ -1451,6 +1533,8 @@ def run_whisper_check() -> Dict[str, Any]:
         num_speakers=config.asr.num_speakers,
         min_speakers=config.asr.min_speakers,
         max_speakers=config.asr.max_speakers,
+        allow_cpu_fallback=config.gpu.allow_cpu_fallback,
+        min_free_memory_mb=config.gpu.min_free_memory_mb,
     )
 
     load_start = time.perf_counter()

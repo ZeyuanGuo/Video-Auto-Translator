@@ -1,4 +1,4 @@
-"""Whisper 模型来源可用性检查。"""
+"""Whisper 模型从哪里来：本地目录、下载缓存，或联网下载。"""
 
 from pathlib import Path
 from typing import Optional
@@ -10,8 +10,26 @@ def resolve_faster_whisper_repo_id(model_name: str) -> str:
     return faster_whisper_utils._MODELS.get(model_name, model_name)
 
 
+class WhisperModelUnavailable(RuntimeError):
+    """找不到识别模型，也下载不了。换计算方式解决不了这个问题。"""
+
+
+def local_whisper_model_dir(model_name: str, download_root: Optional[str]) -> Optional[str]:
+    """返回 <模型目录>/<模型名>/ 这个完整的本地模型，没有时返回 None。
+
+    网页“准备”页下载的模型就放在这里，加载时完全不联网。
+    """
+    if not download_root:
+        return None
+    directory = Path(download_root) / model_name
+    complete = all((directory / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json"))
+    return str(directory) if complete else None
+
+
 def has_local_whisper_cache(model_name: str, download_root: Optional[str]) -> bool:
     """检查本地是否已有可用的 Whisper 模型缓存。"""
+    if local_whisper_model_dir(model_name, download_root):
+        return True
     required_files = ("model.bin", "config.json")
     repo_id = resolve_faster_whisper_repo_id(model_name)
 
@@ -83,7 +101,7 @@ def ensure_whisper_model_source_available(
     if can_access_huggingface(timeout_seconds=timeout_seconds):
         return
 
-    raise RuntimeError(
+    raise WhisperModelUnavailable(
         format_whisper_model_load_error(
             model_name,
             download_root,

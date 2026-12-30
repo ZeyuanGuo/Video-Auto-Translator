@@ -12,6 +12,16 @@ Supports both **CLI** and **Web UI**. The CLI is the core capability layer; the 
 
 ---
 
+## No Command Line (For Everyday Users)
+
+**Windows 10 / 11**: download `VAT-Setup-<version>.exe` from [Releases](https://github.com/ZeyuanGuo/Video-Auto-Translator/releases) and run it, click “安装” (Install), then double-click the “视频翻译” icon on the desktop. A web page opens in your browser; drag a video in and click “开始” (Start). Models and GPU components are downloaded automatically, and a dedicated GPU is not required. The interface is in Chinese; see the [step-by-step guide](packaging/windows/安装说明.md) (in Chinese).
+
+**Linux server with Docker**: run `packaging/docker/start.sh`, then open `http://127.0.0.1:8094`. An NVIDIA GPU is used automatically when available. To open it from other computers on the same network, start it with `VAT_LISTEN=0.0.0.0 VAT_WEB_PASSWORD=<password> packaging/docker/start.sh`.
+
+The installer is built with `python packaging/windows/build.py`, which also runs on Linux. Pushing a `v<version>` tag makes GitHub Actions build it and attach it to a release.
+
+---
+
 ## First Successful Run (Minimum Local-File Path)
 
 If this is your first time using VAT, do not start with playlists, watch mode, upload, or WebUI. First make sure one local video can run through the minimum path:
@@ -47,7 +57,7 @@ Notes:
 
 > ⚠️ VAT is primarily developed and tested on **Linux multi-GPU servers** (Ubuntu 22.04, CUDA 12.x, multiple RTX 4090s).
 >
-> If you are running on a **Windows home PC**, you may encounter:
+> On a **Windows home PC**, prefer the [installer](#no-command-line-for-everyday-users): it prepares Python, the CUDA components, FFmpeg and yt-dlp for you. If you set up the command-line environment on Windows yourself, you may encounter:
 > - Path and environment variable differences for CUDA / FFmpeg / yt-dlp
 > - Multi-GPU scheduling features have not been tested on Windows
 > - Some dependencies (e.g., faster-whisper) may require extra steps to install on Windows
@@ -58,7 +68,7 @@ Notes:
 
 ## Design Goals
 
-VAT is designed for **server-side batch video translation**, not as a single-video desktop tool.
+VAT is designed for **server-side batch video translation**, not as a single-video desktop tool. If you only want to translate a few videos now and then, use the [installer](#no-command-line-for-everyday-users), which runs the same pipeline.
 
 ### Architecture
 
@@ -75,6 +85,7 @@ VAT is designed for **server-side batch video translation**, not as a single-vid
 - **Crash recovery**: auto-detects orphaned tasks after process crashes, resumes on restart
 - **Watch mode**: auto-monitors YouTube Playlists, discovers new videos and submits full-pipeline processing tasks automatically (see [Watch Mode Spec](docs/WATCH_MODE_SPEC.md))
 - **Cross-process resource locks**: when multiple VAT processes run concurrently, YouTube download and Bilibili upload rates are automatically coordinated to prevent throttling
+- **Replaceable storage and database**: finished videos can live on a NAS, and the database can move from SQLite to PostgreSQL so several machines work through the same videos. You set this once in the config; the pipeline, CLI and WebUI are used the same way (see [Several machines](docs/multi_machine.md), in Chinese)
 
 ---
 
@@ -147,6 +158,8 @@ Based on [yt-dlp](https://github.com/yt-dlp/yt-dlp):
 - LLM automatic video info translation (title, description, tags), with post-translation name normalization (e.g., regional variants → standard Mandarin)
 - **Live stream handling**: three-stage strategy (attempt `live_from_start` → wait for stream end → VOD download), transparent to the upper pipeline
 - **Upcoming videos**: supports submitting tasks for unpublished videos; the download stage automatically polls until the video is published
+- **Automatic route switching**: list several proxies in order under `proxy.candidates.downloader`; on a 403, a network error or "confirm you're not a bot", the next one is used. When expired cookies cause a 403, the download is retried once without them
+- **Completeness checks**: audio/video duration and quality are verified after download; incomplete files never reach later stages
 
 ### Bilibili Upload
 
@@ -166,6 +179,7 @@ Based on [biliup](https://github.com/biliup/biliup):
 - Step-level state tracking: each stage independently tracked, supports resumption
 - Config snapshot caching: changing segmentation params only re-runs segmentation, not ASR
 - Multi-video parallel processing (configurable concurrency)
+- One task per video at a time: a duplicate submission waits for the first to finish, then skips completed stages
 
 ### Error Handling & Quality Assurance
 
@@ -180,7 +194,10 @@ The pipeline classifies processing errors into three severity levels:
 Core principles:
 - **Translation zero-tolerance**: No missing segments allowed in translation output. Batch failures fall back to single-item retry, but any single failure marks the entire stage as FAILED
 - **Optimization tolerates jitter**: Tolerates up to max(2, total×5%) batch failures, keeping original text for failed batches. Beyond that threshold → FAILED
-- **Non-retryable errors fail-fast**: Auth failures, region restrictions etc. are never retried
+- **Segmentation never rewrites the text**: it only decides where to break. If the LLM's text differs from the original by more than 5% it is asked to redo it; if it still differs, the original segments are kept
+- **Non-retryable errors fail-fast**: Auth failures, exhausted balance, region restrictions etc. are never retried
+- **Finished files are always complete**: downloads and encodes are written and checked locally, then moved to storage and renamed into place. A power or network failure midway leaves the previous file intact, and tasks wait when storage is temporarily unavailable
+- **Daily database backup**: while the WebUI is running, the SQLite database is backed up once a day to `_database_backups` in the storage directory; the latest 7 copies are kept
 - **Non-fatal issues are traceable**: Warning-level issues are stored in the database `processing_notes` field and displayed as ⚠ indicators in the Web UI video detail page
 
 ---
@@ -232,8 +249,9 @@ Key configuration items:
 
 | Config | Description |
 |--------|-------------|
-| `storage.work_dir` | Working directory (intermediate files) |
-| `storage.output_dir` | Output directory (final videos) |
+| `storage.work_dir` | Working directory (intermediate files; keep it on a local disk) |
+| `storage.output_dir` | Output directory (final videos; may be a NAS mount) |
+| `storage.database_path` | Database location: a SQLite file by default, or a `postgresql://` address shared by several machines |
 | `storage.models_dir` | Model files directory |
 | `asr.model` | Whisper model (recommended: `large-v3`) |
 | `asr.language` | Source language (e.g., `ja`) |
@@ -241,6 +259,7 @@ Key configuration items:
 | `llm.base_url` | Global LLM API endpoint |
 | `translator.llm.model` | LLM model for translation |
 | `translator.llm.enable_reflect` | Enable reflective translation |
+| `web.access_password` | WebUI access password (empty means no password) |
 
 Each stage (split, translate, optimize) supports independent `api_key` / `base_url` / `model` overrides; empty values inherit from global config.
 
@@ -397,6 +416,8 @@ data/videos/<VIDEO_ID>/
 └── final.mp4             # Final video with embedded subtitles
 ```
 
+When the output directory is on a NAS or another disk, download fragments and in-progress encodes stay in `storage.work_dir`; extracted audio goes to the system temp directory. They are deleted after use and take no space here.
+
 ---
 
 ## Web UI
@@ -411,6 +432,8 @@ vat web
 # Or specify port
 vat web --port 8080
 ```
+
+The WebUI listens on all network interfaces by default, so other devices on the same network can open it. To restrict access, set `web.access_password` in `config/config.yaml`, or start it with `--host 127.0.0.1` to allow this machine only.
 
 ### Video Management
 
@@ -463,7 +486,7 @@ A dedicated Watch management page for managing all auto-monitor sessions. Start/
 
 ### Database Browser
 
-Built-in read-only SQLite database browser (`/database`) for viewing all table schemas and data, with pagination, search, sorting, and JSON field expansion. Useful for development debugging and data inspection.
+Built-in read-only database browser (`/database`) for viewing all table schemas and data, with pagination, search, sorting, and JSON field expansion. Useful for development debugging and data inspection.
 
 <p align="center">
   <img src="docs/assets/webui_database.png" alt="Database Browser" width="90%">
@@ -504,16 +527,21 @@ vat/
 │   └── progress.py       #   Progress tracking
 ├── web/                  # Web management UI (FastAPI + Jinja2)
 │   ├── app.py            #   App entry + page routes
-│   ├── jobs.py           #   Job manager (subprocess scheduling + SQLite persistence)
+│   ├── jobs.py           #   Job manager (subprocess scheduling + database persistence)
 │   ├── routes/           #   API routes (videos/playlists/tasks/bilibili/prompts/watch/database)
 │   └── templates/        #   Jinja2 + TailwindCSS templates
 ├── cli/                  # CLI commands (click)
-├── services/             # Business logic (Playlist sync/Watch service/metadata mgmt)
+├── services/             # Business logic (Playlist sync/Watch service/metadata mgmt/home-edition setup and quick translate)
+├── media/                # Media probing and audio extraction
 ├── subtitle_utils/       # Subtitle utilities (text alignment, format definitions)
 ├── utils/                # Common utilities (GPU mgmt, logging, cache, validation, cross-process resource locks)
-├── database.py           # SQLite data layer (WAL mode)
+├── storage.py            # Unified video file access (local disk/NAS, waits for storage, atomic publish)
+├── database.py           # Data layer (videos, tasks, playlists)
+├── db_engine.py          # Database connections (SQLite WAL mode / PostgreSQL)
+├── launcher.py           # Home-edition launcher (checks, starts the web page, restarts after a crash, restores a damaged database)
 ├── config.py             # Configuration management (YAML + env vars)
 └── models.py             # Data model definitions
+packaging/                # Build files for the Windows installer and Docker
 ```
 
 Direct maintainer entry points for the most important module docs: [CLI module docs](vat/cli/readme.md), [Web module docs](vat/web/readme.md), and [Services module docs](vat/services/readme.md).
@@ -567,6 +595,7 @@ See the archived reference [GPU Allocation Spec (Archived)](docs/archive/gpu_all
 | [Qwen3-Omni Captioner Evaluation](docs/qwen3_omni_caption.md) | Reproduction, expanded testing, conclusions, and future usage guidance for the audio summary model |
 | [Prompt Optimization Guide](docs/prompt_optimization_guide.md) | Translation/optimization prompt writing |
 | [GPU Allocation Spec (Archived)](docs/archive/gpu_allocation_spec.md) | Multi-GPU scheduling strategy |
+| [Several Machines](docs/multi_machine.md) | Shared storage and database: setup, switching and backup (in Chinese) |
 | [WebUI Manual](docs/webui_manual.md) | Web UI operation guide |
 | [YouTube Subtitles](docs/youtube_manual_subtitles.md) | YouTube manual subtitle detection and usage |
 | [Subtitle Style Guide](docs/subtitle_style_guide.md) | ASS subtitle style template guide |

@@ -44,6 +44,8 @@ biliup>=0.4.0
 # 使用Python内置的sqlite3，无需额外依赖
 
 # 工具库
+filelock>=3.12
+psutil>=5.9; sys_platform == "win32"  # 查询和结束进程
 python-dateutil>=2.8.0
 croniter>=1.3.0            # Cron 表达式解析（定时上传）
 

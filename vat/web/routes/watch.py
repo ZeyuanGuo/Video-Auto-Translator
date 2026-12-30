@@ -8,7 +8,6 @@ Watch 模式 API 路由
 - 查看 round 详情
 """
 import json
-import os
 from datetime import datetime
 from typing import Optional, List
 
@@ -16,6 +15,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from vat import db_engine
 from vat.database import Database
 from vat.services.watch_service import WatchService
 from vat.web.deps import get_db, get_web_config
@@ -39,6 +39,16 @@ class WatchStartRequest(BaseModel):
     force: bool = False
     fail_fast: bool = False
     once: bool = False
+
+
+def _session_alive(db, row) -> bool:
+    """监控进程是否仍在运行，它可能在另一台机器上"""
+    pid, identity = row['pid'], WatchService._recorded_identity(row)
+    if not pid:
+        return False
+    if db_engine.owned_elsewhere(identity):
+        return db_engine.remote_owner_alive(db.db_path, identity, pid)
+    return WatchService._is_pid_alive(pid) and WatchService._identity_matches(pid, identity)
 
 
 @router.get("/sessions")
@@ -69,7 +79,7 @@ async def list_sessions(
         
         # 检查 running session 的进程是否存活
         if sess['status'] == 'running' and sess.get('pid'):
-            sess['pid_alive'] = WatchService._is_pid_alive(sess['pid'])
+            sess['pid_alive'] = _session_alive(db, row)
         else:
             sess['pid_alive'] = None
         
@@ -97,7 +107,7 @@ async def get_session(session_id: str):
     sess['config'] = json.loads(sess['config']) if sess.get('config') else {}
     
     if sess['status'] == 'running' and sess.get('pid'):
-        sess['pid_alive'] = WatchService._is_pid_alive(sess['pid'])
+        sess['pid_alive'] = _session_alive(db, row)
     
     return sess
 
@@ -148,13 +158,13 @@ async def start_watch(req: WatchStartRequest):
     # 检查是否已有 running session 监控同一 playlist
     with db.get_connection() as conn:
         running = conn.execute(
-            "SELECT session_id, playlist_ids, pid FROM watch_sessions WHERE status = 'running'"
+            "SELECT session_id, playlist_ids, pid, config FROM watch_sessions WHERE status = 'running'"
         ).fetchall()
     
     for row in running:
         existing_pls = json.loads(row['playlist_ids'])
         overlap = set(existing_pls) & set(req.playlist_ids)
-        if overlap and WatchService._is_pid_alive(row['pid'] or 0):
+        if overlap and _session_alive(db, row):
             return JSONResponse(
                 {"error": f"Playlist {overlap} 已被 session {row['session_id']} 监控中"},
                 status_code=409
@@ -189,9 +199,7 @@ async def start_watch(req: WatchStartRequest):
 
 @router.post("/sessions/{session_id}/stop")
 async def stop_session(session_id: str):
-    """停止 Watch Session（发送 SIGTERM）"""
-    import signal
-    
+    """停止 Watch Session"""
     db = get_db()
     
     with db.get_connection() as conn:
@@ -207,7 +215,7 @@ async def stop_session(session_id: str):
         return JSONResponse({"error": f"Session 状态为 {row['status']}，无法停止"}, status_code=400)
     
     pid = row['pid']
-    if not pid or not WatchService._is_pid_alive(pid):
+    if not _session_alive(db, row):
         # 进程已死，直接标记为 stopped
         with db.get_connection() as conn:
             conn.execute(
@@ -217,7 +225,7 @@ async def stop_session(session_id: str):
         return {"message": "Session 进程已不存在，已标记为 stopped"}
     
     try:
-        os.kill(pid, signal.SIGTERM)
+        WatchService.request_stop(db, pid, WatchService._recorded_identity(row))
         return {"message": f"已发送停止信号到 PID {pid}"}
     except Exception as e:
         return JSONResponse({"error": f"停止失败: {e}"}, status_code=500)
