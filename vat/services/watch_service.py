@@ -17,6 +17,7 @@ Watch 模式服务
 
 import json
 import os
+import re
 import signal
 import time
 import uuid
@@ -43,6 +44,13 @@ from ..utils import process
 from ..utils.logger import setup_logger
 
 logger = setup_logger("watch_service")
+
+# 断网、超时、对方服务 5xx、上传通道被占用：恢复后重试就能成功，与视频或设置有问题的失败区分开
+_TEMPORARY_FAILURE = re.compile(
+    r"timed? ?out|connection ?(error|reset|refused|aborted)|max retries exceeded|eof occurred"
+    r"|name resolution|bytes read, \d+ more expected|InternalServerError|RateLimitError"
+    r"|upstream stream ended|(error code:|http error) 5\d\d|获取资源锁", re.IGNORECASE)
+_TEMPORARY_RETRY_FACTOR = 16  # 默认 3 次 × 16，每 30 分钟检查一次时约为一天
 
 
 class WatchService:
@@ -495,7 +503,7 @@ class WatchService:
                 continue
             
             # 排除超过重试上限的失败视频
-            if has_failed and self._retry_counts.get(vid, 0) >= self._max_retries:
+            if has_failed and self._retries_exhausted(vid):
                 self._record_exhausted_candidate(vid)
                 continue
             
@@ -598,7 +606,7 @@ class WatchService:
             if has_running or all_completed:
                 continue
 
-            if has_failed and self._retry_counts.get(vid, 0) >= self._max_retries:
+            if has_failed and self._retries_exhausted(vid):
                 self._record_exhausted_candidate(vid)
                 continue
             candidates.append(vid)
@@ -626,6 +634,14 @@ class WatchService:
                 (video_id, step.value)
             ).fetchone()
             return row
+
+    def _retries_exhausted(self, video_id: str) -> bool:
+        """失败次数是否已到上限。断网或对方服务故障时多给机会，恢复后自动接着处理。"""
+        errors = [task['error_message'] or '' for step in self._target_steps()
+                  if (task := self._get_latest_task(video_id, step)) and task['status'] == TaskStatus.FAILED.value]
+        temporary = bool(errors) and all(_TEMPORARY_FAILURE.search(error) for error in errors)
+        limit = self._max_retries * (_TEMPORARY_RETRY_FACTOR if temporary else 1)
+        return self._retry_counts.get(video_id, 0) >= limit
 
     def _record_exhausted_candidate(self, video_id: str) -> None:
         for step in self._target_steps():

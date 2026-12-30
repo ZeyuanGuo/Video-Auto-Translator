@@ -334,5 +334,5 @@ watch:
   default_stages: "all"                       # 默认处理阶段（all = 全流程含上传）
   max_new_videos_per_round: 20                # 每轮最多提交的新视频数（0=使用代码内安全上限50）
   default_concurrency: 1                      # 提交任务时的默认并发数
-  max_retries: 3                              # 同一视频最大重试次数（跨轮次累计）
+  max_retries: 3                              # 同一视频最大重试次数（跨轮次累计）；断网、超时等临时故障按 16 倍计算
   fetch_upload_dates: false                   # Watch 默认只发现新视频，不逐条请求日期（避免 YouTube PO token 阻塞）

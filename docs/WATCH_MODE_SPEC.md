@@ -267,7 +267,7 @@ def _get_retry_candidates(self, video_ids: List[str]) -> List[str]:
     3. 如果视频有 failed task → 加入重试列表
     
     重试限制：
-    - 同一视频最多重试 max_retries 次（默认 3，避免无限循环）
+    - 同一视频最多重试 max_retries 次（默认 3，避免无限循环）；断网、超时、对方服务 5xx 等临时故障按 16 倍计算，恢复后自动接着处理
     - 通过 _retry_counts 字典跨轮次累计
     """
 ```

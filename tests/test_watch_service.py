@@ -1870,6 +1870,28 @@ class TestFullLifecycle:
                 # 第 3 次超过限制，不再重试
                 mock_job_manager.assert_not_called()
 
+    @pytest.mark.parametrize("error, temporary", [
+        ("ASRError: 智能断句失败: Request timed out.", True),
+        ("ASRError: 智能断句失败: Split chunk 3/155 failed: RetryError[<Future at 0x7f state=finished raised InternalServerError>]", True),
+        ("ASRError: 智能断句失败: Error code: 502 - {'error': {'message': 'Upstream request failed'}}", True),
+        ("UploadError: 上传失败: HTTPSConnectionPool(host='api.bilibili.com', port=443): Max retries exceeded with url: /x (Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of protocol')))", True),
+        ("UploadError: 上传异常: 获取资源锁 'bilibili_upload' 超时（等待 1207s > 1200s）", True),
+        ("DownloadError: 下载失败: ERROR: [download] Got error: 100 bytes read, 2000 more expected", True),
+        ("DownloadError: 下载失败: 下载完成但找不到视频文件", False),
+        ("ASRError: 翻译失败: Error code: 401 - invalid api key", False),
+        ("ASRError: 翻译失败: 余额不足", False),
+        ("", False),
+    ])
+    def test_outage_does_not_use_up_retries(self, mock_config, mock_db, tmp_db, error, temporary):
+        _insert_task(tmp_db, "v_net", TaskStep.DOWNLOAD.value, TaskStatus.FAILED.value)
+        with sqlite3.connect(tmp_db) as conn:
+            conn.execute("UPDATE tasks SET error_message = ? WHERE video_id = 'v_net'", (error,))
+        watch = WatchService(config=mock_config, db=mock_db, playlist_ids=["PL_max"], once=True)
+        watch._retry_counts["v_net"] = watch._max_retries
+        assert watch._retries_exhausted("v_net") is not temporary
+        watch._retry_counts["v_net"] = watch._max_retries * 16
+        assert watch._retries_exhausted("v_net")
+
 
 class TestDurableWatchOwnership:
     @staticmethod
