@@ -347,6 +347,29 @@ def test_waiting_for_gpu_files_can_be_skipped(preparation):
     assert state["ready"] and "有空时" in state["summary"] and preparation.settings.device == "cpu"
 
 
+def test_automatic_retry_keeps_the_choice_to_use_the_processor(preparation, monkeypatch):
+    """选了“先用处理器”，下小模型时断网：自动再试时不能又回去下显卡组件。"""
+    from vat.utils.downloads import DownloadCancelled, NetworkProblem
+    monkeypatch.setattr(preparation.module, "_AUTO_RETRY_SEC", 0.2)
+    attempts = []
+
+    def wait(cancelled):
+        preparation.home.use_processor_now()
+        raise DownloadCancelled("下载已取消")
+
+    def download_model(name, *_):
+        attempts.append(name)
+        if attempts.count("small") == 1 and name == "small":
+            raise NetworkProblem("下载中断了，连不上网络。")
+        preparation.models.add(name)
+
+    preparation.install_problem = wait
+    preparation.module.download_model = download_model
+    state = preparation.run()
+    assert state["ready"] and preparation.settings.device == "cpu"
+    assert preparation.installs == 1
+
+
 def test_stopping_the_program_while_downloading_is_not_a_fallback(preparation):
     from vat.utils.downloads import DownloadCancelled
 

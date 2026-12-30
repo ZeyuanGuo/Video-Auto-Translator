@@ -115,6 +115,16 @@ class TestVertexNativeClient:
             assert time.monotonic() - started < 2
         reset_llm_runtime_state()
 
+    def test_default_client_follows_the_same_waiting_rules(self, monkeypatch):
+        """没有单独设置密钥和地址的步骤用的是全局客户端。"""
+        monkeypatch.setenv("VAT_LLM_REQUEST_TIMEOUT", "45")
+        monkeypatch.setenv("OPENAI_API_KEY", "key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+        reset_llm_runtime_state()
+        client = get_or_create_client()
+        assert client.max_retries == 0 and client.timeout.read == 45
+        reset_llm_runtime_state()
+
     @pytest.mark.parametrize("status_code, error_class", [
         (400, openai.BadRequestError), (401, openai.AuthenticationError),
     ])

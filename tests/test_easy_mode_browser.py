@@ -125,12 +125,12 @@ def test_from_first_open_to_finished_video(page, home, internet, tmp_path):
     expect(page.get_by_role("heading", name="正在准备")).to_be_visible()
     expect(page.get_by_text("已下载")).to_be_visible(timeout=30_000)
 
-    # 下载到一半断网
+    # 下载到一半断网：页面说明情况，网络恢复后不用点任何按钮就接着下
     internet.download_broken = True
-    expect(page.get_by_text("已下载的部分会保留")).to_be_visible(timeout=60_000)
+    expect(page.get_by_text("正在重新连接")).to_be_visible(timeout=60_000)
     plain(page)
     internet.download_broken = False
-    page.get_by_role("button", name="重试").click()
+    expect(page.get_by_text("正在重新连接")).to_be_hidden(timeout=60_000)
 
     # 还没准备完就点“先不翻译”：说明要等什么，而不是没有反应；改主意还能填
     page.get_by_role("link", name="先不翻译").click()

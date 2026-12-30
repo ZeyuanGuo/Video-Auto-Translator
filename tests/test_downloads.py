@@ -26,6 +26,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         body = CONTENT if self.path != "/tampered" else CONTENT[:-1] + b"x"
         start = 0
+        if self.path.startswith("/always-breaks"):  # 不支持续传，而且每次都在中途断开
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[:700_000])
+            self.wfile.flush()
+            self.connection.close()
+            return
         if self.headers.get("Range") and self.path != "/no-range":
             start = int(self.headers["Range"].split("=")[1].rstrip("-"))
             self.send_response(200 if self.path == "/modelscope" else 206)
@@ -219,6 +227,14 @@ def test_long_outage_is_reported_as_a_network_problem(server, tmp_path, monkeypa
     server.server_close()
     with pytest.raises(NetworkProblem, match="连不上网络"):
         fetch(_file(server, "/good"), tmp_path / "b.bin")
+
+
+def test_site_that_always_breaks_is_given_up_even_if_every_try_takes_long(server, tmp_path, monkeypatch):
+    """每次都下很久才断开时，先出错的地址已经休息完了，也要算试过一轮。"""
+    monkeypatch.setattr(downloads, "_REST_SEC", 0)
+    monkeypatch.setattr(downloads, "_GIVE_UP_SEC", 0.3)
+    with pytest.raises(NetworkProblem):
+        fetch(_file(server, "/always-breaks", "/always-breaks?2"), tmp_path / "model.bin")
 
 
 def test_waiting_for_the_network_can_be_cancelled(server, tmp_path, monkeypatch):

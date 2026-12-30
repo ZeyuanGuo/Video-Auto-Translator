@@ -47,10 +47,23 @@ _RETRYABLE_ERROR_PATTERNS = [
     r'Connection timed out',
     r'SSLError',
     r'EOF occurred',
+    r'timed out',
+    r'\d+ more expected',  # 下载到一半连接断开
+    r'IncompleteRead',
+    r'Connection broken',
+    r'\d+ bytes missing',  # SOCKS 代理断开
+    r'Failed to resolve',
+    r'Name or service not known',
+    r'Temporary failure in name resolution',
+    r'getaddrinfo failed',
+    r'WinError 100(?:53|54|60|61)',
+    r'HTTP Error 50[04]',
 ]
 
 # 不可重试的错误关键词（YouTube 限制、需要用户操作）
 # 等待无法解决，需要更换 IP/cookie 等
+_DISK_PROBLEM = re.compile(r"No space left on device|Errno 28\b|Disk quota exceeded", re.IGNORECASE)
+
 _NON_RETRYABLE_ERROR_PATTERNS = [
     r'Sign in to confirm',
     r'rate[\-\s]?limit',
@@ -293,10 +306,14 @@ class _RouteCycle:
         self._index = 0
         self._waited, self._next_wait = 0, _RETRY_INITIAL_WAIT_SEC
         self.network_failed = False  # 这一轮里有没有线路是因为网络不通失败的
+        self.refused: Optional[Dict[str, Any]] = None  # 这一轮里能连上、但被 YouTube 拒绝的线路
 
-    def next(self, error_msg: str) -> Optional[Dict[str, Any]]:
-        """返回下一条线路的配置；这一轮已经全部试过时返回 None。"""
-        self.network_failed = self.network_failed or _is_retryable_network_error(error_msg)
+    def next(self, error_msg: str, options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """记下当前线路的结果，返回下一条线路的配置；这一轮已经全部试过时返回 None。"""
+        if _is_retryable_network_error(error_msg):
+            self.network_failed = True
+        else:
+            self.refused = options
         if self._index + 1 >= len(self._candidates):
             return None
         self._index += 1
@@ -316,7 +333,7 @@ class _RouteCycle:
         time.sleep(self._next_wait)
         self._waited += self._next_wait
         self._next_wait = min(self._next_wait * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
-        self._index, self.network_failed = 0, False
+        self._index, self.network_failed, self.refused = 0, False, None
         return dict(self._options)
 
     def made_progress(self) -> None:
@@ -508,9 +525,6 @@ class YouTubeDownloader(PlatformDownloader):
             'no_warnings': False,
             'extract_flat': extract_info_only,
             'skip_unavailable_fragments': False,
-            # 通过 Python 调用时默认一次都不重试，几 GB 的视频遇到一次超时就会中断
-            'retries': 10,
-            'fragment_retries': 10,
             'logger': YtDlpLogger(),  # 使用自定义日志记录器
             'progress_hooks': [], # 可以添加进度回调
         }
@@ -908,20 +922,20 @@ class YouTubeDownloader(PlatformDownloader):
                 if not is_upcoming_event_error(error_msg) and (
                     self._is_proxy_rotation_error(error_msg) or self._is_media_client_fallback_error(error_msg)
                 ):
-                    other_route = routes.next(error_msg)
+                    other_route = routes.next(error_msg, ydl_opts)
                     if other_route is not None:
                         ydl_opts = other_route
                         continue
-                    if routes.network_failed:
-                        ydl_opts = routes.wait(error_msg)
-                        continue
-                    if not default_client_tried:
+                    if routes.refused and not default_client_tried:
                         default_client_tried = True
                         logger.warning(
                             f"YouTube 信息请求触发 {error_msg[:100]}，"
                             "自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
                         )
-                        ydl_opts = self._build_quality_fallback_opts(ydl_opts)
+                        ydl_opts = self._build_quality_fallback_opts(routes.refused)
+                        continue
+                    if routes.network_failed:
+                        ydl_opts = routes.wait(error_msg)
                         continue
 
                 # 预约/首播视频：yt-dlp 在 extract_info 就会抛异常，要与真正的失败区分开
@@ -950,10 +964,8 @@ class YouTubeDownloader(PlatformDownloader):
             if isolated_cookie is not None:
                 isolated_cookie.unlink(missing_ok=True)
 
-    def _download_with_default_client(self, url: str, ydl_opts: Dict[str, Any], output_dir: Path,
-                                      video_id: str, error_msg: str) -> Optional[str]:
-        """各条线路都被 YouTube 拒绝时，不带账号、用默认 client 再试，最后试一次直连。"""
-        self._clean_partial_downloads(output_dir, video_id)
+    def _download_with_default_client(self, url: str, ydl_opts: Dict[str, Any], error_msg: str) -> Optional[str]:
+        """被 YouTube 拒绝时，不带账号、用默认 client 再试，最后试一次直连。"""
         logger.warning(
             f"YouTube 媒体请求触发 {error_msg[:100]}，自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
         )
@@ -976,7 +988,11 @@ class YouTubeDownloader(PlatformDownloader):
         Raises:
             RuntimeError: 不可重试错误或重试耗尽
         """
+        # 通过 Python 调用时默认一次都不重试，几 GB 的视频遇到一次超时就会中断。
+        # 每次最多等 20 秒，所以次数不能多，否则很久才会换线路
+        ydl_opts = {'retries': 3, 'fragment_retries': 3, **ydl_opts}
         routes = _RouteCycle(self.proxy_candidates, ydl_opts)
+        default_client_tried = False
         output_dir = Path(str(ydl_opts.get("outtmpl", ""))).parent
         received = self._received_bytes(output_dir, video_id)
 
@@ -984,6 +1000,8 @@ class YouTubeDownloader(PlatformDownloader):
             error_msg = self._attempt_download(url, ydl_opts)
             if error_msg is None:
                 return
+            if _DISK_PROBLEM.search(error_msg):  # 换线路没有用
+                raise RuntimeError(f"视频下载失败: {error_msg}")
 
             same_route = (self._after_page_reload(ydl_opts, error_msg, video_id)
                           or self._drop_refused_cookies(ydl_opts, error_msg))
@@ -993,14 +1011,16 @@ class YouTubeDownloader(PlatformDownloader):
 
             if not (self._is_proxy_rotation_error(error_msg) or self._is_media_client_fallback_error(error_msg)):
                 raise RuntimeError(f"视频下载失败: {error_msg}")
-            other_route = routes.next(error_msg)
+            other_route = routes.next(error_msg, ydl_opts)
             if other_route is not None:
                 ydl_opts = other_route
                 continue
-            if not routes.network_failed:
-                error_msg = self._download_with_default_client(url, ydl_opts, output_dir, video_id, error_msg)
+            if routes.refused and not default_client_tried:
+                default_client_tried = True
+                error_msg = self._download_with_default_client(url, routes.refused, error_msg)
                 if error_msg is None:
                     return
+            if not routes.network_failed:
                 raise RuntimeError(f"视频下载失败（默认 client fallback）: {error_msg}")
 
             now_received = self._received_bytes(output_dir, video_id)

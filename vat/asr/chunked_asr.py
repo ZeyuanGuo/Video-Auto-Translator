@@ -51,6 +51,9 @@ _WORKER_QUEUE_TIMEOUT_SEC = 2     # worker 从队列取任务的超时时间（�
 _EMPTY_CHUNK_MAX_RETRIES = 2     # 空 chunk 结果最大重试次数（重试后仍为空则视为真正无语音）
 
 
+_LOAD_OOM_MAX = 10           # 检查时显存够、加载时却不够，连续这么多次就不再试
+
+
 class _GpuBusy(Exception):
     """这张卡的显存被别的程序占用，需要换一张卡。"""
 
@@ -158,8 +161,11 @@ def _gpu_worker_loop(
                 asr_model = _load_model_with_memory_check(
                     gpu_id, whisper_kwargs, min_free_memory_mb, worker_logger
                 )
-            except _GpuBusy:
-                result_queue.put({'released': True, 'gpu_id': gpu_id})
+            except _GpuBusy as busy:
+                released = {'released': True, 'gpu_id': gpu_id}
+                if busy.__cause__:
+                    released['load_error'] = str(busy.__cause__)
+                result_queue.put(released)
                 break
             except Exception as e:
                 worker_logger.error(f"GPU {gpu_id} 模型加载失败: {e}")
@@ -313,6 +319,7 @@ def _load_model_with_memory_check(
         except Exception as e:
             if _is_out_of_memory(e):  # 检查之后、加载之前，显存被别的程序占走了
                 worker_logger.warning(f"GPU {gpu_id} 加载模型时显存不足，换一张卡")
+                time.sleep(_MEMORY_CHECK_INTERVAL_SEC)  # 抢占显存的程序可能还在继续申请
                 raise _GpuBusy(gpu_id) from e
             error_msg = str(e).lower()
             is_network_error = any(kw in error_msg for kw in [
@@ -636,6 +643,7 @@ class ChunkedASR:
             expected_results = total_chunks
             received_results = 0
             failed_chunks = []
+            load_failures = 0
             
             while received_results < expected_results:
                 try:
@@ -661,6 +669,10 @@ class ChunkedASR:
                     raise RuntimeError(error)
 
                 if result.get('released'):
+                    if result.get('load_error'):
+                        load_failures += 1
+                        if load_failures >= _LOAD_OOM_MAX:
+                            raise RuntimeError(result['load_error'])
                     _close_worker(workers.pop(result['gpu_id']))
                     idle_gpu_ids = [g for g in visible_gpu_ids if g not in workers]
                     next_gpu_id = _select_worker_gpu_ids(idle_gpu_ids, min_free_memory_mb)[0]
@@ -673,6 +685,7 @@ class ChunkedASR:
 
                 idx = result['chunk_idx']
                 received_results += 1
+                load_failures = 0
                 
                 if result['error']:
                     logger.error(f"Chunk {idx} 最终失败: {result['error']}")

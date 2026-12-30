@@ -111,20 +111,23 @@ def fetch(
     problems: List[str] = []
     rounds, moved, reached = 0, time.monotonic(), _size(part)  # 最近一次有进展的时间，和那时的大小
     routes = [_Route(url, use_system_proxy) for url in item.urls for use_system_proxy in _proxy_choices()]
+    failed = set()  # 这一轮里出过错的线路
     while routes:
         remaining = item.size - _size(part)
         if _size(part) > reached:
             rounds, moved, reached = 0, time.monotonic(), _size(part)
             problems.clear()
-        if all(one.resting for one in routes):  # 刚刚每条都试过，都不通
+        if all(one in failed or one.resting for one in routes):  # 刚刚每条都试过，都不通
             if time.monotonic() - moved > _GIVE_UP_SEC:
                 break
             notify("网络不稳定，正在重新连接。已下载的部分会保留")
             _wait(min(_ROUND_WAIT_SEC * 2 ** rounds, 30), cancelled)
             rounds += 1
+            failed.clear()
             for one in routes:
                 one.wake()
-        route = min(routes, key=lambda one: one.rank(remaining))  # 同样好时按原来的顺序
+        # 这一轮出过错的先不用；同样好时按原来的顺序
+        route = min(routes, key=lambda one: (one in failed, one.rank(remaining)))
         others = [one for one in routes if one is not route]
         try:
             _download(route, part, item.size, others, progress, cancelled)
@@ -142,6 +145,7 @@ def fetch(
         except (httpx.HTTPError, ValueError) as exc:
             problems.append(f"{route.host} {_reason(exc)}")
             logger.info("从 %s 下载 %s 失败: %s: %s", route.host, item.name, type(exc).__name__, exc)
+            failed.add(route)
             route.rest(whole_host=isinstance(exc, httpx.TransportError))
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403, 404, 410):
                 routes = others  # 这个地址没有这个文件，再试也一样

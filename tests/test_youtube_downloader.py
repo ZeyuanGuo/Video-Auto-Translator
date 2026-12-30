@@ -1825,10 +1825,52 @@ class TestDownloadPathResilience:
                                             downloader._get_ydl_opts(tmp_path), "test12345678")
         assert 1800 <= sum(waits) < 2400 and used[:6] == ["a", "b", "c"] * 2
 
-    def test_media_requests_are_retried_on_the_same_route_first(self, tmp_path):
+    def test_media_requests_are_retried_on_the_same_route_first(self, monkeypatch, tmp_path):
         """通过 Python 调用时 yt-dlp 默认不重试，大文件一次超时就会中断。"""
-        opts = YouTubeDownloader()._get_ydl_opts(tmp_path)
-        assert opts["retries"] >= 5 and opts["fragment_retries"] >= 5
+        downloader = YouTubeDownloader()
+        seen = []
+        monkeypatch.setattr(downloader, "_attempt_download", lambda url, opts: seen.append(opts))
+        downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678",
+                                        downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert seen[0]["retries"] == seen[0]["fragment_retries"] == 3
+
+    @pytest.mark.parametrize("step", ["download", "extract"])
+    def test_refusal_is_answered_with_the_default_client_even_if_other_routes_are_broken(self, monkeypatch, tmp_path, step):
+        """a 能连上但被拒绝，b、c 已经坏了：先用 a 不带账号再试，不能按断网等半小时。"""
+        part = tmp_path / "test12345678.f399.mp4.part"
+        part.write_bytes(b"x")
+        downloader, used, waits = self._use_routes(monkeypatch, tmp_path, lambda route, times: (
+            self._BROKEN if route != "a" else "HTTP Error 403: Forbidden" if times == 1 else None))
+        opts = downloader._get_ydl_opts(tmp_path)
+        if step == "download":
+            downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678", opts, "test12345678")
+        else:
+            assert downloader._extract_info_with_retry("https://www.youtube.com/watch?v=test12345678", opts)
+        assert used == ["a", "b", "c", "a"] and not waits
+        assert part.exists()
+
+    @pytest.mark.parametrize("error", [
+        "104857600 bytes read, 953483264 more expected. Giving up after 3 retries",
+        "Unable to download API page: Failed to resolve 'www.youtube.com' ([Errno -3] Temporary failure in name resolution)",
+        "[0x1] 2 bytes missing (caused by ProxyError)",
+        "The read operation timed out",
+        "[WinError 10054] 远程主机强迫关闭了一个现有的连接。",
+        "HTTP Error 504: Gateway Time-out",
+    ])
+    def test_every_kind_of_broken_connection_changes_the_route(self, monkeypatch, tmp_path, error):
+        downloader, used, waits = self._use_routes(monkeypatch, tmp_path,
+                                                   lambda route, times: error if route == "a" else None)
+        downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678",
+                                        downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert used == ["a", "b"] and not waits
+
+    def test_full_disk_is_reported_at_once(self, monkeypatch, tmp_path):
+        downloader, used, waits = self._use_routes(
+            monkeypatch, tmp_path, lambda *_: "unable to download video data: [Errno 28] No space left on device")
+        with pytest.raises(RuntimeError, match="No space left"):
+            downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678",
+                                            downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert used == ["a"] and not waits
 
     def test_download_with_retry_retries_on_nonzero_return_with_retryable_error(self, monkeypatch, tmp_path):
         attempts = []

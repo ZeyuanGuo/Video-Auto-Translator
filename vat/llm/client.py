@@ -602,7 +602,8 @@ def get_llm_client() -> Any:
                         "OPENAI_BASE_URL and OPENAI_API_KEY environment variables must be set"
                     )
 
-                _global_client = OpenAI(base_url=base_url, api_key=api_key)
+                _global_client = OpenAI(
+                    base_url=base_url, api_key=api_key, timeout=_request_timeout(), max_retries=0)
 
     return _global_client
 

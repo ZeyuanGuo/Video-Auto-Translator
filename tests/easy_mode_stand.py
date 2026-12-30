@@ -67,6 +67,8 @@ class FakeInternet:
                     return
                 self.send_response(206 if start else 200)
                 self.send_header("Content-Length", str(size - start))
+                if start:
+                    self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
                 self.end_headers()
                 with open(path, "rb") as stream:
                     stream.seek(start)

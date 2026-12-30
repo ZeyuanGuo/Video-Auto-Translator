@@ -409,10 +409,54 @@ def test_gpu_worker_gives_up_card_taken_while_loading(monkeypatch):
     monkeypatch.setattr("vat.utils.gpu.check_gpu_free_memory", lambda gpu_id, minimum: True)
     monkeypatch.setattr(whisper_wrapper, "WhisperASR", NoRoom)
 
+    monkeypatch.setattr(chunked_asr_module.time, "sleep", lambda _seconds: None)
+
     chunked_asr_module._gpu_worker_loop(2, queue.Queue(), results, {}, "ja", 8000)
 
-    assert results.get_nowait() == {"released": True, "gpu_id": 2}
+    released = results.get_nowait()
+    assert released["released"] and released["gpu_id"] == 2 and "out of memory" in released["load_error"]
     assert results.empty()
+
+
+def _run_chunks(monkeypatch, tmp_path, process):
+    """用假的识别进程跑一段音频的多卡识别。"""
+    monkeypatch.setattr(chunked_asr_module.multiprocessing, "get_context",
+                        lambda method: SimpleNamespace(Queue=queue.Queue, Process=process))
+    monkeypatch.setattr(chunked_asr_module, "_get_visible_gpu_ids", lambda: [0])
+    monkeypatch.setattr(chunked_asr_module, "_select_worker_gpu_ids", lambda ids, minimum: list(ids))
+    monkeypatch.setattr("vat.asr.model_source.ensure_whisper_model_source_available", lambda *a, **k: None)
+    monkeypatch.setattr(ChunkedASR, "_extract_whisper_init_kwargs", lambda self, whisper: {})
+    audio = tmp_path / "demo.mp3"
+    audio.write_bytes(b"fake")
+    chunked = ChunkedASR(asr_class=object, audio_path=str(audio), chunk_length=600, chunk_overlap=10,
+                         asr_kwargs={"whisper_asr": SimpleNamespace(min_free_memory_mb=8000, language="ja"), "language": "ja"})
+    return chunked._asr_chunks_multiprocess([(b"fake", 0)], None, 1)
+
+
+def test_model_that_never_fits_is_reported_instead_of_trying_forever(monkeypatch, tmp_path):
+    started = []
+
+    class NeverFits:
+        name = "worker"
+
+        def __init__(self, target, args, name):
+            self.args = args
+
+        def start(self):
+            started.append(self.args[0])
+            self.args[2].put({"released": True, "gpu_id": self.args[0], "load_error": "CUDA out of memory"})
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+        close = terminate = kill = lambda self: None
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _run_chunks(monkeypatch, tmp_path, NeverFits)
+    assert len(started) == chunked_asr_module._LOAD_OOM_MAX
 
 
 def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatch, tmp_path):

@@ -137,6 +137,7 @@ class Environment:
             if self.running or (not repair and self.ready()):
                 return
             self._reset()
+            self._without_gpu.clear()
             if self._waiting:  # 不等了，现在就试
                 self._waiting, self._repair_next = False, repair
                 self._wake.set()
@@ -148,7 +149,6 @@ class Environment:
         self.steps, self.error = [], ""
         self._wake.clear()
         self._cancel.clear()
-        self._without_gpu.clear()
         self._checked_models.clear()
 
     def use_processor_now(self) -> None:
@@ -169,10 +169,11 @@ class Environment:
                 if self._cancel.is_set():
                     self._waiting = False
                     return
-                repair = self._repair_next and not self._waiting
-                if self._waiting:  # 时间到了，没有人点“重试”
+                if self._waiting:  # 时间到了，没有人点“重试”：要不要核对、用不用显卡都和上次一样
                     self._reset()
                     self._waiting = False
+                else:
+                    repair = self._repair_next
 
     def _attempt(self, repair: bool) -> bool:
         """准备一次。返回要不要过一会儿自动再试。"""
@@ -279,6 +280,8 @@ class Environment:
             return False
         step = self._step("gpu", "下载显卡组件", "有了它，识别速度能快好几倍")
         try:
+            if self._without_gpu.is_set():  # 自动再试时，之前已经选过不等了
+                raise DownloadCancelled("先用处理器")
             progress = _Progress(step)
             self.gpu_components.install(
                 progress, lambda: self._cancel.is_set() or self._without_gpu.is_set(), progress.notify)
