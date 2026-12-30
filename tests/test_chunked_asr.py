@@ -1,5 +1,6 @@
 import os
 import queue
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ import vat.asr.whisper_wrapper as whisper_wrapper_module
 
 from vat.asr.chunked_asr import ChunkedASR, _load_model_with_memory_check
 from vat.asr.whisper_wrapper import WhisperASR
+from vat.utils.hardware import AsrPlan
 
 
 class _FakeLogger:
@@ -221,8 +223,8 @@ def test_asr_chunks_multiprocess_preflights_hf_connectivity_when_cache_missing(m
 def test_whisper_model_load_preflights_single_gpu_path(monkeypatch):
     asr = WhisperASR.__new__(WhisperASR)
     asr.model_name = "large-v3"
-    asr.device = "cpu"
-    asr.compute_type = "float32"
+    asr._plan_lock = threading.Lock()
+    asr._use_plan(AsrPlan("cpu", "float32"))
     asr.download_root = "/tmp/isolated-models"
     asr.gpu_id = None
     asr.model = None
@@ -440,8 +442,8 @@ def test_multiprocess_moves_to_the_freest_card_when_a_worker_gives_up(monkeypatc
 def test_whisper_model_load_maps_physical_index_to_cuda_index(monkeypatch):
     asr = WhisperASR.__new__(WhisperASR)
     asr.model_name = "test-gpu-map"
-    asr.device = "cuda"
-    asr.compute_type = "float16"
+    asr._plan_lock = threading.Lock()
+    asr._use_plan(AsrPlan("cuda", "float16"))
     asr.download_root = None
     asr.gpu_id = 2
     asr.model = None

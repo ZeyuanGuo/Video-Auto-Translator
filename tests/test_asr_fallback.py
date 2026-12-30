@@ -117,6 +117,23 @@ def test_parallel_parts_switch_together(one_card):
     assert ("cpu", "int8") not in FakeModel.loaded
 
 
+def test_model_loaded_for_an_abandoned_plan_is_dropped(one_card, monkeypatch):
+    """加载 float16 的途中，并行的另一段已经换成 int8_float16：不能再把 float16 的模型放回去。"""
+    asr = make_asr()
+    first = asr.plan
+
+    class SlowModel(FakeModel):
+        def __init__(self, name, device, compute_type, **kwargs):
+            super().__init__(name, device, compute_type, **kwargs)
+            if compute_type == "float16":
+                assert asr._switch_plan(first, RuntimeError("CUDA failed with error out of memory"))
+
+    monkeypatch.setattr(whisper_wrapper, "WhisperModel", SlowModel)
+    assert len(asr.asr_audio(one_card).segments) == 1
+    assert asr.plan == hardware.AsrPlan("cuda", "int8_float16") and asr.model.key == ("cuda", "int8_float16")
+    assert [key[3] for key in WhisperASR._model_cache] == ["int8_float16"]
+
+
 @pytest.fixture
 def no_card(monkeypatch):
     def missing(arguments):

@@ -221,11 +221,11 @@ class WhisperASR:
             raise
     
     def _use_plan(self, plan) -> None:
-        self.plan = plan
         self.device = plan.device
         self.compute_type = plan.compute_type
         if plan.device == "cpu":
             self.gpu_id = None
+        self.plan = plan
 
     def _switch_plan(self, failed_plan, error: Exception) -> bool:
         """当前方式失败后换下一个。没有可换的，或者换了也没用时返回 False。"""
@@ -245,6 +245,13 @@ class WhisperASR:
             gc.collect()  # 先释放显存，再加载下一个
             self._use_plan(self._plans[position])
             return True
+
+    def _use_model(self, plan, model) -> None:
+        """采用按 plan 加载好的模型。加载期间并行的另一段已换成别的方式时不采用，由 _run_with_plans 重来。"""
+        with self._plan_lock:
+            if self.plan is not plan:
+                raise RuntimeError(f"加载期间已改用{self.plan}")
+            self.model = model
 
     def _run_with_plans(self, action: Callable, progress_callback: Optional[Callable[[str], None]] = None):
         """加载模型并执行 action；显卡报错时按 self._plans 换下一种方式重来。"""
@@ -308,17 +315,18 @@ class WhisperASR:
         """加载faster-whisper模型（原有逻辑）"""
         # nvidia-smi physical indices can differ from CUDA's logical order,
         # especially when a failed card is omitted by the CUDA driver.
+        plan, gpu_id = self.plan, self.gpu_id
         device_index = (
-            get_cuda_device_index(self.gpu_id)
-            if self.device == "cuda" and self.gpu_id is not None else 0
+            get_cuda_device_index(gpu_id)
+            if plan.device == "cuda" and gpu_id is not None else 0
         )
-        cache_key = (self.model_name, self.device, device_index, self.compute_type, self.download_root)
+        cache_key = (self.model_name, plan.device, device_index, plan.compute_type, self.download_root)
         
         # 先检查缓存
         with self._model_cache_lock:
-            if cache_key in self._model_cache:
-                self.model = self._model_cache[cache_key]
-                return
+            cached = self._model_cache.get(cache_key)
+        if cached is not None:
+            return self._use_model(plan, cached)
         
         # 使用锁确保只有一个线程加载模型
         with self._model_load_lock:
@@ -328,11 +336,11 @@ class WhisperASR:
             
             # 再次检查缓存（可能在等待锁时其他线程已加载）
             with self._model_cache_lock:
-                if cache_key in self._model_cache:
-                    self.model = self._model_cache[cache_key]
-                    return
+                cached = self._model_cache.get(cache_key)
+            if cached is not None:
+                return self._use_model(plan, cached)
             
-            logger.info(f"正在加载Whisper模型: {self.model_name} ({self.device}, {self.compute_type})")
+            logger.info(f"正在加载Whisper模型: {self.model_name} ({plan.device}, {plan.compute_type})")
             if self.download_root:
                 logger.info(f"模型下载目录: {self.download_root}")
             
@@ -357,15 +365,15 @@ class WhisperASR:
                 # 构建模型参数
                 local_dir = local_whisper_model_dir(self.model_name, self.download_root)
                 model_kwargs = {
-                    "device": self.device,
-                    "compute_type": self.compute_type,
+                    "device": plan.device,
+                    "compute_type": plan.compute_type,
                 }
                 if self.download_root and not local_dir:
                     model_kwargs["download_root"] = self.download_root
                 
                 # 通过 device_index 指定目标 GPU，不依赖 CUDA_VISIBLE_DEVICES
                 # CUDA visibility restrictions are included in the UUID mapping.
-                if self.device == "cuda":
+                if plan.device == "cuda":
                     model_kwargs["device_index"] = device_index
                 
                 # 加载模型
@@ -386,7 +394,12 @@ class WhisperASR:
                 # 缓存模型
                 with self._model_cache_lock:
                     self._model_cache[cache_key] = model
-                    self.model = model
+                try:
+                    self._use_model(plan, model)
+                except RuntimeError:
+                    with self._model_cache_lock:
+                        self._model_cache.pop(cache_key, None)
+                    raise
                 
                 logger.info("模型加载完成")
             finally:
