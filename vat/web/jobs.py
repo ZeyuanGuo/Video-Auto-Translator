@@ -5,6 +5,7 @@ Web 任务持久化
 """
 import os
 import json
+import re
 import subprocess
 import sys
 from typing import Optional, List, Dict
@@ -773,20 +774,18 @@ class JobManager:
             return 0.0
         
         try:
-            log_content = Path(log_file).read_text(encoding="utf-8", errors="replace")
-            lines = log_content.strip().split("\n")
-            
-            import re
-            for line in reversed(lines):
-                # 优先匹配批次总进度：[TOTAL:50%]
-                total_match = re.search(r'\[TOTAL:(\d+)%\]', line)
-                if total_match:
-                    return float(total_match.group(1)) / 100.0
-                # 回退：匹配单视频进度 [50%]
-                match = re.search(r'\[(\d+)%\]', line)
-                if match:
-                    return float(match.group(1)) / 100.0
-        except Exception:
+            size = Path(log_file).stat().st_size
+            # 页面每两秒看一次，长任务的日志有几十 MB：先看末尾，没有再看全文
+            for length in dict.fromkeys((min(size, 256 * 1024), size)):
+                with open(log_file, "rb") as stream:
+                    stream.seek(size - length)
+                    lines = stream.read(length).decode("utf-8", errors="replace").splitlines()
+                for line in reversed(lines):
+                    # 优先匹配批次总进度 [TOTAL:50%]，回退到单视频进度 [50%]
+                    match = re.search(r'\[TOTAL:(\d+)%\]', line) or re.search(r'\[(\d+)%\]', line)
+                    if match:
+                        return float(match.group(1)) / 100.0
+        except OSError:
             pass
         
         return 0.0
@@ -1021,7 +1020,6 @@ class JobManager:
         - [SUCCESS] 成功信息... 成功并带消息
         - [FAILED] 失败原因... 失败并带原因
         """
-        import re
         
         if not job.log_file or not Path(job.log_file).exists():
             return JobStatus.FAILED, "日志文件不存在", 0.0
@@ -1063,20 +1061,18 @@ class JobManager:
         self._refresh_stale_running_jobs()
 
     def _refresh_stale_running_jobs(self) -> None:
-        """在读取活动 job 视图前收敛死亡 running 与卡住 pending。"""
+        """在读取活动 job 视图前更新进度，并收敛死亡 running 与卡住 pending。"""
         with self._get_connection() as conn:
             now = db_engine.now(conn)
             rows = conn.execute(
-                """SELECT job_id, pid, owner, status, created_at FROM web_jobs
+                """SELECT job_id, status, created_at FROM web_jobs
                    WHERE status IN (?, ?)""",
                 (JobStatus.RUNNING.value, JobStatus.PENDING.value),
             ).fetchall()
 
         for row in rows:
             if row["status"] == JobStatus.RUNNING.value:
-                pid = row["pid"]
-                if not pid or not self._is_owner_alive(pid, row["owner"]):
-                    self.update_job_status(row["job_id"])
+                self.update_job_status(row["job_id"])
                 continue
 
             created_raw = row["created_at"]

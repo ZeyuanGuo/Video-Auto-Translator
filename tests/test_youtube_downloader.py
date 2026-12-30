@@ -191,6 +191,18 @@ class TestWaitForStreamEnd:
         assert all(path != str(source_cookie) and not Path(path).exists() for path in cookie_paths)
         assert source_cookie.read_text(encoding="utf-8") == source_content
 
+    def test_broken_route_does_not_delay_the_end_of_a_stream(self, stream_status_probe, monkeypatch):
+        """坏线路上查不到状态时马上换下一条，查得到的那条线路下次接着用。"""
+        responses, calls = stream_status_probe
+        responses.extend([RuntimeError("EOF occurred in violation of protocol"), {"live_status": None},
+                          {"live_status": "is_live", "is_live": True}, {"live_status": "post_live"}])
+        waits = []
+        monkeypatch.setattr("vat.downloaders.youtube.time.sleep", waits.append)
+        YouTubeDownloader(proxy_candidates=["a", "b", "c"])._wait_for_stream_end(
+            "https://www.youtube.com/watch?v=abc123def45", "abc123def45")
+        assert [opts["proxy"] for opts in calls] == ["a", "b", "c", "c"]
+        assert len(waits) == 2
+
     def test_explicit_direct_keeps_environment_proxy_disabled(self, stream_status_probe, tmp_path):
         responses, calls = stream_status_probe
         responses.append({"live_status": "was_live"})
@@ -1739,6 +1751,84 @@ class TestDownloadPathResilience:
         assert requests == ["/missing"]
         assert [call.get("proxy") for call in calls] == ["http://first:1", "http://second:2"]
         assert all(call["skip_unavailable_fragments"] is False for call in calls)
+
+    @staticmethod
+    def _use_routes(monkeypatch, tmp_path, outcomes):
+        """outcomes(线路, 第几次用这条线路) 返回错误信息，或 None 表示成功。返回下载器、线路记录和等待记录。"""
+        used, waits = [], []
+
+        class RouteYoutubeDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                route = self.opts.get("proxy", "直连")
+                used.append(route)
+                error = outcomes(route, used.count(route))
+                if error is None:
+                    return 0
+                self.opts["logger"].error(error)
+                return 1
+
+            def extract_info(self, _url, download=False):
+                if self.download([_url]):
+                    raise RuntimeError(self.opts["logger"].last_error)
+                return {"id": "test12345678"}
+
+        monkeypatch.setattr("vat.downloaders.youtube.YoutubeDL", RouteYoutubeDL)
+        monkeypatch.setattr("vat.downloaders.youtube.time.sleep", waits.append)
+        return YouTubeDownloader(proxy="a", proxy_candidates=["a", "b", "c"]), used, waits
+
+    _BROKEN = "Unable to download API page: EOF occurred in violation of protocol (_ssl.c:997)"
+
+    @pytest.mark.parametrize("step", ["download", "extract"])
+    def test_broken_routes_are_skipped_and_the_first_route_gets_another_turn(self, monkeypatch, tmp_path, step):
+        """a 偶尔超时，b、c 已经坏了：不能守着坏线路重试到放弃。"""
+        downloader, used, waits = self._use_routes(monkeypatch, tmp_path, lambda route, times: (
+            self._BROKEN if route != "a" else "Read timed out." if times == 1 else None))
+        opts = downloader._get_ydl_opts(tmp_path)
+        if step == "download":
+            downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678", opts, "test12345678")
+        else:
+            assert downloader._extract_info_with_retry("https://www.youtube.com/watch?v=test12345678", opts)
+        assert used == ["a", "b", "c", "a"]
+        assert waits == [30]
+
+    def test_received_part_is_kept_and_download_goes_on_while_it_grows(self, monkeypatch, tmp_path):
+        """网络一直断断续续，但每轮都多下了一点：不清掉已下载的部分，也不因为总等待时间长而放弃。"""
+        part = tmp_path / "test12345678.f399.mp4.part"
+        part.write_bytes(b"x" * 10)
+
+        def outcome(route, times):
+            if route == "a":
+                with open(part, "ab") as output:
+                    output.write(b"x")
+                return None if times == 80 else "Read timed out."
+            return self._BROKEN if route == "b" else "HTTP Error 403: Forbidden"
+
+        downloader, used, waits = self._use_routes(monkeypatch, tmp_path, outcome)
+        downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678",
+                                        downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert part.stat().st_size == 90 and used.count("a") == 80
+        assert set(waits) == {30}
+
+    def test_download_gives_up_when_nothing_arrives_for_half_an_hour(self, monkeypatch, tmp_path):
+        downloader, used, waits = self._use_routes(monkeypatch, tmp_path, lambda *_: self._BROKEN)
+        with pytest.raises(RuntimeError, match="分钟未恢复"):
+            downloader._download_with_retry("https://www.youtube.com/watch?v=test12345678",
+                                            downloader._get_ydl_opts(tmp_path), "test12345678")
+        assert 1800 <= sum(waits) < 2400 and used[:6] == ["a", "b", "c"] * 2
+
+    def test_media_requests_are_retried_on_the_same_route_first(self, tmp_path):
+        """通过 Python 调用时 yt-dlp 默认不重试，大文件一次超时就会中断。"""
+        opts = YouTubeDownloader()._get_ydl_opts(tmp_path)
+        assert opts["retries"] >= 5 and opts["fragment_retries"] >= 5
 
     def test_download_with_retry_retries_on_nonzero_return_with_retryable_error(self, monkeypatch, tmp_path):
         attempts = []

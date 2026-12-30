@@ -1,10 +1,12 @@
+import socket
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
 from unittest.mock import MagicMock
 import openai
 import httpx
-from tenacity import stop_after_attempt, wait_none
+from tenacity import RetryError, stop_after_attempt, wait_none
 
 from vat.llm.client import (
     _get_vertex_access_token,
@@ -59,6 +61,59 @@ class TestVertexNativeClient:
         assert fake_client.chat.completions.create.call_count == 2
         assert fake_client.chat.completions.create.call_args_list[0].kwargs["reasoning_effort"] == "xhigh"
         assert "reasoning_effort" not in fake_client.chat.completions.create.call_args_list[1].kwargs
+
+    @pytest.mark.parametrize("configured, sent", [("low", "low"), ("", "xhigh")])
+    def test_configured_thinking_level_is_sent(self, monkeypatch, configured, sent):
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.return_value = response
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+
+        call_llm.__wrapped__(messages=[{"role": "user", "content": "Hello"}], model="gpt-6.2-sol",
+                             base_url="https://example.com/v1", reasoning_effort=configured)
+
+        assert fake_client.chat.completions.create.call_args.kwargs["reasoning_effort"] == sent
+
+    def test_gateway_timeout_keeps_a_configured_thinking_level(self, monkeypatch):
+        """去掉参数后服务会用自己的默认强度，可能比设置里的更高、更慢。"""
+        error = openai.InternalServerError("gateway timeout", response=httpx.Response(
+            524, request=httpx.Request("POST", "https://example.com/v1/chat/completions")), body={})
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = [error, response]
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+
+        call_llm.__wrapped__.retry_with(wait=wait_none())(
+            messages=[{"role": "user", "content": "Hello"}], model="gpt-6.2-sol",
+            base_url="https://example.com/v1", reasoning_effort="low")
+
+        assert [call.kwargs["reasoning_effort"] for call in fake_client.chat.completions.create.call_args_list] \
+            == ["low", "low"]
+
+    def test_optional_calls_give_up_early(self, monkeypatch):
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = openai.APIConnectionError(
+            request=httpx.Request("POST", "https://example.com/v1/chat/completions"))
+        monkeypatch.setattr("vat.llm.client.get_or_create_client", lambda *a, **kw: fake_client)
+
+        with pytest.raises(RetryError):
+            call_llm.__wrapped__.retry_with(wait=wait_none())(
+                messages=[{"role": "user", "content": "Hello"}], model="glm", base_url="https://example.com/v1",
+                max_attempts=2)
+
+        assert fake_client.chat.completions.create.call_count == 2
+
+    def test_hung_connection_is_dropped_after_the_configured_time(self, monkeypatch):
+        """连接一直没有动静时，等满设置的时间就算超时；SDK 自己不再偷偷重试。"""
+        monkeypatch.setenv("VAT_LLM_REQUEST_TIMEOUT", "0.3")
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            reset_llm_runtime_state()
+            client = get_or_create_client("key", f"http://127.0.0.1:{silent.getsockname()[1]}", "__VAT_DIRECT__")
+            started = time.monotonic()
+            with pytest.raises(openai.APITimeoutError):
+                client.chat.completions.create(model="m", messages=[{"role": "user", "content": "Hello"}])
+            assert time.monotonic() - started < 2
+        reset_llm_runtime_state()
 
     @pytest.mark.parametrize("status_code, error_class", [
         (400, openai.BadRequestError), (401, openai.AuthenticationError),

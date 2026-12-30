@@ -13,6 +13,7 @@
 
 <section class="card">
     <h1 id="title">正在准备</h1>
+    <p id="wait" class="notice" role="status" hidden>还没有准备好，所以先回到了这里。准备完成后就能翻译视频。</p>
     <p id="intro" class="hint">第一次使用要下载一些文件，全部自动完成，不用您操作。可以先往下填翻译服务。</p>
     <ul class="steps" id="steps"></ul>
     <div class="notice" id="environment" role="status" hidden></div>
@@ -58,6 +59,7 @@
 <script>
 let provider = document.querySelector("[name=provider]:checked").value, configured = null, ready = false;
 let editing = location.hash === "#translation";
+const sentBack = new URLSearchParams(location.search).get("wait"); // 没准备好就点了“翻译视频”
 
 function showProvider() {
     for (const node of document.querySelectorAll(".how")) node.hidden = node.dataset.provider !== provider;
@@ -131,6 +133,7 @@ function showEnvironment(environment) {
     ready = environment.ready;
     $("title").textContent = ready ? "准备好了" : error ? "准备没有完成" : "正在准备";
     $("intro").hidden = ready || !!error;
+    $("wait").hidden = !sentBack || ready;
     $("steps").replaceChildren(...(ready && !steps.length ? [] : steps).map(step => {
         const item = make("li", {className: step.state}, make("span", {textContent: step.title}));
         if (step.message) item.append(make("small", {textContent: "　" + step.message}));

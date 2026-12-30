@@ -292,7 +292,7 @@ class TestAgentLoopContracts:
     def test_agent_loop_retries_after_validation_failure(self, translator, monkeypatch):
         calls = []
 
-        def fake_call_llm(*, messages, model, api_key, base_url, proxy):
+        def fake_call_llm(*, messages, model, api_key, base_url, proxy, reasoning_effort):
             calls.append(messages)
             resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"1": "ok"}'))])
             return resp
@@ -349,7 +349,7 @@ class TestOptimizeChunkContracts:
         ])
         calls = []
 
-        def fake_call_llm(*, messages, model, temperature, api_key, base_url, proxy):
+        def fake_call_llm(*, messages, model, temperature, api_key, base_url, proxy, reasoning_effort):
             calls.append(messages)
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=next(responses)))])
 

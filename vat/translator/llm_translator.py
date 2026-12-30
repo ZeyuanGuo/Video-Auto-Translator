@@ -43,6 +43,8 @@ class LLMTranslator(BaseTranslator):
         proxy: str = "",
         optimize_proxy: str = "",
         enable_fallback: bool = False,
+        reasoning_effort: str = "",
+        optimize_reasoning_effort: str = "",
         update_callback: Optional[Callable] = None,
         progress_callback: Optional[Callable] = None,
     ):
@@ -63,6 +65,8 @@ class LLMTranslator(BaseTranslator):
             proxy: 翻译 LLM 代理地址（空字符串=使用环境变量）
             optimize_proxy: 优化 LLM 代理地址（空字符串=使用 proxy）
             enable_fallback: 批量翻译失败时是否自动回退到逐条翻译（默认关闭）
+            reasoning_effort: 翻译模型的思考强度（空字符串=支持的最高强度）
+            optimize_reasoning_effort: 优化模型的思考强度（空字符串=支持的最高强度）
             update_callback: 数据回调（每批翻译结果）
             progress_callback: 进度消息回调
         """
@@ -86,6 +90,8 @@ class LLMTranslator(BaseTranslator):
         self.proxy = proxy
         self.optimize_proxy = optimize_proxy  # 由 config.get_stage_proxy 统一 resolve，无类内 fallback
         self.enable_fallback = enable_fallback
+        self.reasoning_effort = reasoning_effort
+        self.optimize_reasoning_effort = optimize_reasoning_effort
         # optimize 可独立覆写，留空则使用 translate 的凭据（api_key/base_url 的 fallback 由调用方处理）
         self.optimize_model = optimize_model or model
         self.optimize_api_key = optimize_api_key if optimize_api_key else api_key
@@ -113,6 +119,7 @@ class LLMTranslator(BaseTranslator):
             "api_key": self.optimize_api_key,
             "base_url": self.optimize_base_url,
             "proxy": self.optimize_proxy,
+            "reasoning_effort": self.optimize_reasoning_effort,
             "expected_keys": set(subtitle_chunk.keys()),
             "messages": [
                 {"role": "system", "content": prompt},
@@ -146,6 +153,7 @@ class LLMTranslator(BaseTranslator):
             "api_key": self.api_key,
             "base_url": self.base_url,
             "proxy": self.proxy,
+            "reasoning_effort": self.reasoning_effort,
             "expected_keys": set(subtitle_dict.keys()),
             "messages": [
                 {"role": "system", "content": prompt},
@@ -291,6 +299,7 @@ class LLMTranslator(BaseTranslator):
                     api_key=request["api_key"],
                     base_url=request["base_url"],
                     proxy=request["proxy"],
+                    reasoning_effort=request["reasoning_effort"],
                 )
                 
                 result_text = response.choices[0].message.content
@@ -559,6 +568,7 @@ class LLMTranslator(BaseTranslator):
                 "api_key": request["api_key"],
                 "base_url": request["base_url"],
                 "proxy": request["proxy"],
+                "reasoning_effort": request["reasoning_effort"],
             }
             if "temperature" in request:
                 call_kwargs["temperature"] = request["temperature"]
@@ -614,6 +624,7 @@ class LLMTranslator(BaseTranslator):
             "api_key": self.api_key,
             "base_url": self.base_url,
             "proxy": self.proxy,
+            "reasoning_effort": self.reasoning_effort,
             "expected_keys": expected_keys,
         }
         return self._agent_loop_request(request)
@@ -699,6 +710,7 @@ class LLMTranslator(BaseTranslator):
                     api_key=self.api_key,
                     base_url=self.base_url,
                     proxy=self.proxy,
+                    reasoning_effort=self.reasoning_effort,
                 )
                 translated_text = response.choices[0].message.content.strip()
                 data.translated_text = translated_text

@@ -108,3 +108,11 @@ def test_masking_works_without_card(no_card, tmp_path):
 def test_filter_text_is_unchanged_for_ordinary_paths():
     assert _filter_value(Path("/data/videos/abc/字幕.ass")) == "'/data/videos/abc/字幕.ass'"
     assert _filter_value("C:/a") == r"'C\:/a'"
+
+
+@pytest.mark.parametrize("codec, configured, used", [("h264", 23, "23"), ("libx265", 28, "23"), ("hevc", 24, "19")])
+def test_processor_quality_follows_the_configured_format(codec, configured, used):
+    """给 H.264 定的数值直接用；给 H.265 定的要换算，否则成品会比原片大一倍。"""
+    from vat.embedder.ffmpeg_wrapper import FFmpegWrapper
+    parameters = FFmpegWrapper._cpu_encoder_params(configured, codec)
+    assert parameters[parameters.index("-crf") + 1] == used

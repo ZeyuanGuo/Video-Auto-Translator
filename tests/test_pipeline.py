@@ -927,6 +927,7 @@ class TestSplitStageContracts:
             "model": "split-model",
             "api_key": "split-key",
             "base_url": "https://llm.example/v1",
+            "reasoning_effort": "low",
         }
         raw_srt = processor.output_dir / "original_raw.srt"
         ASRData([ASRDataSeg("甲", 0, 100)]).save(str(raw_srt))
@@ -944,7 +945,7 @@ class TestSplitStageContracts:
         monkeypatch.setattr(chunked_split_module, "ChunkedSplitter", _FakeChunkedSplitter)
 
         assert processor._run_split() is True
-        assert captured["chunk_concurrency"] == 4
+        assert captured["chunk_concurrency"] == 4 and captured["reasoning_effort"] == "low"
         cache = database.get_video("test_vid").metadata
         assert cache["stage_models"]["split"]["model"] == "split-model"
         from vat.utils.cache_metadata import CacheMetadata

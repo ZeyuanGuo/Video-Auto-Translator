@@ -245,6 +245,14 @@ class VocalSeparationConfig:
     save_accompaniment: bool = False              # 是否保存伴奏
 
 
+_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _check_reasoning_effort(section: str, value: str) -> None:
+    if value not in _REASONING_EFFORTS:
+        raise ValueError(f"{section}.reasoning_effort 只能是 {'、'.join(_REASONING_EFFORTS[1:])} 或留空，得到 {value!r}")
+
+
 @dataclass
 class SplitConfig:
     """智能断句配置（归属 ASR）"""
@@ -274,10 +282,12 @@ class SplitConfig:
     # LLM 连接覆写（可选，留空则使用全局 llm 配置）
     api_key: str = ""    # 覆写 API Key（支持 ${VAR_NAME} 环境变量）
     base_url: str = ""   # 覆写 Base URL
+    reasoning_effort: str = ""  # 思考强度，留空 = 模型支持的最高强度
     
     def __post_init__(self):
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
         self.base_url = _resolve_env_var(self.base_url) if self.base_url else ""
+        _check_reasoning_effort("asr.split", self.reasoning_effort)
         if self.chunk_concurrency < 1:
             raise ValueError(
                 f"asr.split.chunk_concurrency 必须 >= 1，得到 {self.chunk_concurrency}"
@@ -367,9 +377,11 @@ class OptimizeConfig:
     base_url: str = ""       # 覆写 Base URL
     batch_size: int = 0      # 覆写批大小（0=继承父级）
     thread_num: int = 0      # 覆写线程数（0=继承父级）
+    reasoning_effort: str = ""  # 覆写思考强度（留空继承父级）
     
     def __post_init__(self):
         """读取自定义提示词文件"""
+        _check_reasoning_effort("translator.llm.optimize", self.reasoning_effort)
         # 解析环境变量
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
         self.base_url = _resolve_env_var(self.base_url) if self.base_url else ""
@@ -400,9 +412,11 @@ class LLMTranslatorConfig:
     # LLM 连接覆写（可选，留空则使用全局 llm 配置）
     api_key: str = ""    # 覆写 API Key（支持 ${VAR_NAME} 环境变量）
     base_url: str = ""   # 覆写 Base URL
+    reasoning_effort: str = ""  # 思考强度，留空 = 模型支持的最高强度
     
     def __post_init__(self):
         """解析环境变量 + 读取自定义提示词文件"""
+        _check_reasoning_effort("translator.llm", self.reasoning_effort)
         self.api_key = _resolve_env_var(self.api_key) if self.api_key else ""
         self.base_url = _resolve_env_var(self.base_url) if self.base_url else ""
         
@@ -436,6 +450,7 @@ class LLMConfig:
     location: str = "global"
     project_id: str = ""
     credentials_path: str = ""
+    request_timeout: int = 600  # 一次请求最多等多少秒，超过就重试
     
     _initialized: bool = field(default=False, repr=False)
     
@@ -462,6 +477,10 @@ class LLMConfig:
         if self.base_url:
             os.environ["OPENAI_BASE_URL"] = self.base_url
             logger.debug(f"已设置 OPENAI_BASE_URL 环境变量: {self.base_url}")
+
+        if self.request_timeout < 30:
+            raise ValueError(f"llm.request_timeout 至少 30 秒，得到 {self.request_timeout}")
+        os.environ["VAT_LLM_REQUEST_TIMEOUT"] = str(self.request_timeout)
 
         os.environ["VAT_LLM_PROVIDER"] = self.provider
         logger.debug(f"已设置 VAT_LLM_PROVIDER 环境变量: {self.provider}")
@@ -892,6 +911,7 @@ class Config:
             location=llm_data.get('location', 'global'),
             project_id=llm_data.get('project_id', ''),
             credentials_path=llm_data.get('credentials_path', ''),
+            request_timeout=int(llm_data.get('request_timeout', LLMConfig.request_timeout)),
         )
         
         # 代理配置（全局默认 + 各环节独立覆盖，自动设置环境变量）
@@ -1007,7 +1027,7 @@ class Config:
         return str(Path(self.storage.models_dir) / self.translator.local.model_filename)
     
     def get_stage_llm_credentials(self, stage: str) -> Dict[str, str]:
-        """获取指定阶段的有效 LLM 凭据（api_key, base_url, model）
+        """获取指定阶段的有效 LLM 凭据和模型（api_key, base_url, model, reasoning_effort）
         
         Resolve 优先级：
         - split:     asr.split        → global llm
@@ -1018,7 +1038,7 @@ class Config:
             stage: 阶段名称 ("split" | "translate" | "optimize")
             
         Returns:
-            {"api_key": str, "base_url": str, "model": str}
+            {"api_key": str, "base_url": str, "model": str, "reasoning_effort": str}
             api_key/base_url 为空字符串表示使用全局配置（由 call_llm 的 get_or_create_client 处理）
         """
         global_key = self.llm.api_key
@@ -1029,12 +1049,14 @@ class Config:
                 "api_key": self.asr.split.api_key or global_key,
                 "base_url": self.asr.split.base_url or global_url,
                 "model": self.asr.split.model or self.llm.model,
+                "reasoning_effort": self.asr.split.reasoning_effort,
             }
         elif stage == "translate":
             return {
                 "api_key": self.translator.llm.api_key or global_key,
                 "base_url": self.translator.llm.base_url or global_url,
                 "model": self.translator.llm.model or self.llm.model,
+                "reasoning_effort": self.translator.llm.reasoning_effort,
             }
         elif stage == "optimize":
             # optimize → translator.llm → global
@@ -1045,6 +1067,7 @@ class Config:
                 "api_key": opt.api_key or trans_key,
                 "base_url": opt.base_url or trans_url,
                 "model": opt.model or self.translator.llm.model or self.llm.model,
+                "reasoning_effort": opt.reasoning_effort or self.translator.llm.reasoning_effort,
             }
         else:
             raise ValueError(f"未知的阶段: {stage}，支持: split, translate, optimize")
@@ -1053,7 +1076,7 @@ class Config:
         """获取 optimize 阶段的完整有效配置（含继承的 batch_size, thread_num 等）
         
         Returns:
-            {"model": str, "api_key": str, "base_url": str,
+            {"model": str, "api_key": str, "base_url": str, "reasoning_effort": str,
              "batch_size": int, "thread_num": int}
         """
         creds = self.get_stage_llm_credentials("optimize")

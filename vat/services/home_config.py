@@ -49,7 +49,7 @@ def build_home_config(data_dir: Path) -> Dict[str, Any]:
     config["asr"]["split"].update(model="", chunk_concurrency=1)
 
     # 翻译：只用一个服务，密钥填好前不翻译
-    config["llm"].update(api_key="", base_url="", model="")
+    config["llm"].update(api_key="", base_url="", model="", request_timeout=300)
     config["translator"]["source_language"] = ""
     config["translator"]["llm"].update(model="", enable_reflect=False, batch_size=30, thread_num=2)
     config["translator"]["llm"]["optimize"].update(enable=False, batch_size=30, thread_num=2)

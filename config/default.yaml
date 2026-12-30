@@ -129,6 +129,7 @@ asr:
     model: "gpt-6.1-sol"                  # 断句使用的 LLM 模型
     api_key: "${VAT_GPT_API_KEY}"         # OpenAI-compatible 中转站 API Key
     base_url: ""                              # 留空 = 使用全局 llm 配置
+    reasoning_effort: ""                    # 思考强度：none/minimal/low/medium/high/xhigh；留空 = 支持的模型用最高。断句用 low 就够，快很多
     
     # 模型升级链：断句失败时自动尝试更强模型（默认关闭）
     allow_model_upgrade: false              # 是否启用模型升级
@@ -180,6 +181,7 @@ translator:
     model: "gemini-3.8-flash"                   # 接口实际可用模型（原 high 别名无可用账户）
     api_key: "${VAT_TRANSLATE_API_KEY}"         # OpenAI-compatible 中转站 API Key
     base_url: ""                              # 留空 = 使用全局 llm 配置
+    reasoning_effort: ""                    # 思考强度，写法同 asr.split；留空 = 支持的模型用最高
     enable_reflect: true                    # 反思翻译（启用后质量更高，但消耗更多 token）
     batch_size: 100                          # 每批处理的字幕数量
     thread_num: 3                            # 并发线程数（Vertex Gemini 共享容量下 10 容易触发 429；默认保守设为 3）
@@ -200,6 +202,7 @@ translator:
       # base_url: "https://ark.cn-beijing.volces.com/api/coding/v3"  # 火山引擎方舟 API
       batch_size: 100                        # 覆写批大小（大 BS 减少 API 调用次数）
       thread_num: 10                          # 覆写线程数（火山引擎建议低并发）
+      reasoning_effort: ""                    # 覆写思考强度，留空 = 与上面的翻译相同
   
   
   # 本地模型配置
@@ -293,6 +296,7 @@ llm:
   api_key: "${VAT_GPT_API_KEY}"              # 全局 GPT API Key
   base_url: ""                               # OpenAI-compatible Base URL，例如 https://api.example.com/v1
   model: "gpt-6.1-sol"                       # 全局默认模型（各阶段未指定 model 时的 fallback）
+  request_timeout: 600                       # 一次请求最多等多少秒，超过就重试；网络常断、模型又快时可以调小
   location: "global"                         # Vertex Native 使用的区域
   project_id: ""                             # Vertex ADC 使用的 GCP project_id
   credentials_path: ""                       # Vertex ADC service account JSON 绝对路径

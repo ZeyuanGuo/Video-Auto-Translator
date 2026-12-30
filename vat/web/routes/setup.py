@@ -99,7 +99,7 @@ def start_page(request: Request):
 @router.get("/quick", response_class=HTMLResponse)
 def quick_page(request: Request):
     if not get_environment().ready():
-        return RedirectResponse("/start", status_code=302)
+        return RedirectResponse("/start?wait=1", status_code=302)
     return _render(request, "quick.html", languages=quick_translate.LANGUAGES)
 
 

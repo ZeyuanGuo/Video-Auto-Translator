@@ -239,7 +239,7 @@ class Preparation:
             raise self.unavailable[name]
         self.models.add(name)
 
-    def install(self, progress, cancelled):
+    def install(self, progress, cancelled, notify=None):
         self.installs += 1
         progress(1, 2)
         if callable(self.install_problem):
@@ -283,6 +283,55 @@ def test_gpu_files_that_cannot_be_installed_do_not_block_the_program(preparation
     assert state["ready"] and state["summary"] == "用显卡识别，速度快"
     assert (preparation.settings.model, preparation.settings.device, preparation.settings.compute_type) \
         == ("large-v3-turbo", "auto", "float16")
+
+
+def test_network_problem_is_retried_without_anyone_clicking(preparation, monkeypatch):
+    from vat.utils.downloads import NetworkProblem
+    monkeypatch.setattr(preparation.module, "_AUTO_RETRY_SEC", 0.3)
+    attempts = []
+
+    def download_model(name, models_dir, progress, cancelled, notify):
+        attempts.append(name)
+        if len(attempts) == 1:  # 第一次断网
+            progress(1, 2)
+            time.sleep(0.05)
+            progress.step.message += "，现在网速比较慢，可以先去做别的事，下载会一直继续"
+            raise NetworkProblem("下载中断了，连不上网络。")
+        preparation.models.add(name)
+
+    preparation.module.download_model = download_model
+    preparation.home.start()
+    deadline = time.monotonic() + 5
+    while not preparation.home.error and time.monotonic() < deadline:
+        time.sleep(0.01)
+    failed = preparation.home.snapshot()
+    assert "自动再试" in failed["error"] and not failed["ready"]
+    assert not any("一直继续" in step["message"] for step in failed["steps"])
+    preparation.home._thread.join(20)
+    assert preparation.home.snapshot()["ready"] and attempts[0] == attempts[1]
+
+
+def test_retry_button_does_not_wait_for_the_next_automatic_try(preparation, monkeypatch):
+    from vat.utils.downloads import NetworkProblem
+    monkeypatch.setattr(preparation.module, "_AUTO_RETRY_SEC", 60)
+    downloaded = preparation.download_model
+    preparation.unavailable["small"] = NetworkProblem("下载中断了，连不上网络。")
+    preparation.home.start()
+    deadline = time.monotonic() + 5
+    while (preparation.home.running or not preparation.home.error) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not preparation.home.running  # 页面据此显示“重试”
+    preparation.unavailable.clear()
+    preparation.home.start()
+    preparation.home._thread.join(10)
+    assert preparation.home.snapshot()["ready"]
+    preparation.models.clear()
+    preparation.unavailable["small"] = NetworkProblem("下载中断了，连不上网络。")
+    preparation.home.start()
+    while not preparation.home._waiting:
+        time.sleep(0.01)
+    preparation.home.stop()  # 等待时退出程序，不能拖到下一次重试
+    assert not preparation.home._thread.is_alive()
 
 
 def test_waiting_for_gpu_files_can_be_skipped(preparation):
@@ -494,6 +543,42 @@ def shelf(tmp_path):
             {"language": "ja", "translate": True, "burn": True} | options))
     return SimpleNamespace(db=db, uploads=uploads, config=config, jobs=jobs, upload=upload,
                            describe=lambda video_id: quick_translate.describe(db, jobs, config, video_id))
+
+
+def test_page_shows_when_the_translation_service_cannot_be_reached(shelf):
+    video_id = shelf.upload("断网", b"offline")
+    trying = "22:01:02 | WARNING  | [GLOBAL] | llm_client | LLM 瞬态错误 (APIConnectionError)，第 1 次请求失败，5.0s 后重试"
+    shelf.jobs.get_log_content = lambda *_args, **_options: ["[10%] 正在识别视频场景...", trying]
+    assert "正在重试" in shelf.describe(video_id)["message"]
+    shelf.jobs.get_log_content = lambda *_args, **_options: [trying, "[20%] 下载完成"]
+    assert "正在重试" not in shelf.describe(video_id)["message"]
+
+
+def test_page_follows_the_progress_written_in_the_log(shelf, tmp_path):
+    """只开着“翻译视频”这一页时，进度也要跟着走。"""
+    from vat.web.jobs import JobManager
+    jobs = JobManager(str(tmp_path / "database.db"), str(tmp_path / "logs"))
+    video_id = shelf.upload("进度", b"progress")
+    log = tmp_path / "logs" / "job_1.log"
+    log.parent.mkdir()
+    log.write_text("[TOTAL:12%] [12%] 听写\n" + "普通日志\n" * 60000, encoding="utf-8")
+    with jobs._get_connection() as conn:
+        conn.execute("""INSERT INTO web_jobs (job_id, video_ids, steps, status, pid, log_file, progress, created_at)
+                        VALUES ('1', ?, '["download"]', 'running', ?, ?, 0, '2026-12-31 00:00:00')""",
+                     (f'["{video_id}"]', os.getpid(), str(log)))
+    percent = lambda: quick_translate.recent(shelf.db, jobs, shelf.config)[0]["percent"]
+    assert percent() == 12
+    with open(log, "a", encoding="utf-8") as output:
+        output.write("[TOTAL:83%] [83%] 压制\n")
+    assert percent() == 83
+
+
+def test_quick_jobs_do_not_translate_titles():
+    from vat.pipeline.executor import apply_quick_options
+    config = Config.from_dict(build_home_config(Path("/tmp/vat")))
+    config.downloader.video_info_translate.enable = config.downloader.scene_identify.enable = True
+    apply_quick_options(config, {"language": "en", "translate": True})
+    assert not config.downloader.video_info_translate.enable and config.downloader.scene_identify.enable
 
 
 def test_same_video_under_another_name_uses_the_new_name(shelf):

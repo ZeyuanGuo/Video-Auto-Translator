@@ -61,6 +61,7 @@ def build_split_llm_request(
     api_key: str = "",
     base_url: str = "",
     proxy: str = "",
+    reasoning_effort: str = "",
 ) -> Dict[str, Any]:
     """构建 split 阶段真实发送的 LLM 请求。"""
     assert text, "调用契约错误: text 不能为空"
@@ -83,6 +84,7 @@ def build_split_llm_request(
         "api_key": api_key,
         "base_url": base_url,
         "proxy": proxy,
+        "reasoning_effort": reasoning_effort,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -137,6 +139,7 @@ def split_by_llm(
     base_url: str = "",
     proxy: str = "",
     segments: List[str] | None = None,
+    reasoning_effort: str = "",
 ) -> List[str]:
     """使用LLM进行文本断句
 
@@ -155,6 +158,7 @@ def split_by_llm(
         model_upgrade_chain: 模型升级顺序列表（从弱到强），仅在 allow_model_upgrade=True 时生效
         proxy: LLM 代理地址（空字符串=使用环境变量）
         segments: 语音识别给出的原始分句。模型反复改动原文、结果不能用时按它断句，字幕内容不会丢
+        reasoning_effort: 模型的思考强度（空字符串=支持的最高强度）
 
     Returns:
         断句后的文本列表
@@ -173,7 +177,7 @@ def split_by_llm(
                 min_word_count_cjk, min_word_count_english, 
                 recommend_word_count_cjk, recommend_word_count_english,
                 scene_prompt, mode,
-                api_key=api_key, base_url=base_url, proxy=proxy,
+                api_key=api_key, base_url=base_url, proxy=proxy, reasoning_effort=reasoning_effort,
             )
             
             if success:
@@ -219,6 +223,7 @@ def _split_with_agent_loop(
     api_key: str = "",
     base_url: str = "",
     proxy: str = "",
+    reasoning_effort: str = "",
 ) -> Tuple[List[str], bool]:
     """使用agent loop 建立反馈循环进行文本断句，自动验证和修正
     
@@ -240,6 +245,7 @@ def _split_with_agent_loop(
         api_key=api_key,
         base_url=base_url,
         proxy=proxy,
+        reasoning_effort=reasoning_effort,
     )
     messages = list(request["messages"])
 
@@ -253,6 +259,7 @@ def _split_with_agent_loop(
             api_key=request["api_key"],
             base_url=request["base_url"],
             proxy=request["proxy"],
+            reasoning_effort=request["reasoning_effort"],
         )
 
         if not response or not response.choices:

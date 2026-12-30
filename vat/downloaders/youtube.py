@@ -284,6 +284,45 @@ def _is_retryable_network_error(error_msg: str) -> bool:
     return False
 
 
+class _RouteCycle:
+    """轮流使用各条线路。全部试过都不行时等一会儿，再从第一条开始。"""
+
+    def __init__(self, candidates: List[str], options: Dict[str, Any]):
+        self._candidates = candidates
+        self._options = dict(options)  # 换线路后恢复 cookie：有的视频、有的出口必须登录才能下载
+        self._index = 0
+        self._waited, self._next_wait = 0, _RETRY_INITIAL_WAIT_SEC
+        self.network_failed = False  # 这一轮里有没有线路是因为网络不通失败的
+
+    def next(self, error_msg: str) -> Optional[Dict[str, Any]]:
+        """返回下一条线路的配置；这一轮已经全部试过时返回 None。"""
+        self.network_failed = self.network_failed or _is_retryable_network_error(error_msg)
+        if self._index + 1 >= len(self._candidates):
+            return None
+        self._index += 1
+        logger.warning(f"YouTube 线路失败，切换到 {self._candidates[self._index]}: {error_msg[:160]}")
+        return {**self._options, 'proxy': self._candidates[self._index]}
+
+    def wait(self, error_msg: str) -> Dict[str, Any]:
+        """等一会儿，返回第一条线路的配置。一直没有进展时抛出异常。"""
+        if self._waited >= _RETRY_MAX_TOTAL_SEC:
+            raise RuntimeError(
+                f"网络错误持续 {self._waited // 60} 分钟未恢复，放弃重试。最后错误: {error_msg}"
+            )
+        logger.warning(
+            f"[网络瞬态错误] 全部线路都不通，等待 {self._next_wait}s 后重试"
+            f"（已等待 {self._waited}s/{_RETRY_MAX_TOTAL_SEC}s）: {error_msg[:160]}"
+        )
+        time.sleep(self._next_wait)
+        self._waited += self._next_wait
+        self._next_wait = min(self._next_wait * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
+        self._index, self.network_failed = 0, False
+        return dict(self._options)
+
+    def made_progress(self) -> None:
+        self._waited, self._next_wait = 0, _RETRY_INITIAL_WAIT_SEC
+
+
 class YtDlpLogger:
     """yt-dlp 日志适配器
     
@@ -469,6 +508,9 @@ class YouTubeDownloader(PlatformDownloader):
             'no_warnings': False,
             'extract_flat': extract_info_only,
             'skip_unavailable_fragments': False,
+            # 通过 Python 调用时默认一次都不重试，几 GB 的视频遇到一次超时就会中断
+            'retries': 10,
+            'fragment_retries': 10,
             'logger': YtDlpLogger(),  # 使用自定义日志记录器
             'progress_hooks': [], # 可以添加进度回调
         }
@@ -517,12 +559,10 @@ class YouTubeDownloader(PlatformDownloader):
     def _is_proxy_rotation_error(error_msg: str) -> bool:
         """Return whether the current HTTP route should be tried again elsewhere.
 
-        This is deliberately narrower than the long retry loop: these errors
-        usually identify a bad proxy/CDN route, so rotating a configured
-        candidate is more useful than waiting tens of seconds on the same one.
+        坏掉的线路有各种报错，包括 SSL 握手中断，所以凡是网络错误都先换线路，不在原地等。
         """
         lowered = (error_msg or "").lower()
-        return any(marker in lowered for marker in (
+        return _is_retryable_network_error(error_msg or "") or any(marker in lowered for marker in (
             "http error 403",
             "http error 502",
             "http error 503",
@@ -550,6 +590,22 @@ class YouTubeDownloader(PlatformDownloader):
             f"经常出现时请重新导出 cookie 并更新 {self.cookies_file}"
         )
         return {key: value for key, value in ydl_opts.items() if key not in ("cookiefile", "extractor_args")}
+
+    def _after_page_reload(self, ydl_opts: Dict[str, Any], error_msg: str, target: str) -> Optional[Dict[str, Any]]:
+        """YouTube 要求刷新页面时，先去掉 cookie，再去掉指定的 client；不是这种错误时返回 None。"""
+        if 'The page needs to be reloaded' not in error_msg:
+            return None
+        if ydl_opts.get('cookiefile'):
+            logger.warning(
+                f"命中 page reload，当前 YouTube cookie 可能已失效或不兼容；"
+                f"建议按 yt-dlp wiki 用无痕窗口单独登录 YouTube 后只导出 youtube.com cookies，"
+                f"并更新 {self.cookies_file}。将移除 cookie 后重试: {target}"
+            )
+            return {key: value for key, value in ydl_opts.items() if key != 'cookiefile'}
+        if ydl_opts.get('extractor_args'):
+            logger.warning(f"命中 page reload，移除 player_client 覆写后重试: {target}")
+            return {key: value for key, value in ydl_opts.items() if key != 'extractor_args'}
+        return None
 
     def _extract_info(self, url: str, ydl_opts: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """查询一次视频信息。带 cookie 被拒绝时，不带 cookie 再查一次才下结论。"""
@@ -831,278 +887,133 @@ class YouTubeDownloader(PlatformDownloader):
         Raises:
             RuntimeError: 不可重试错误或重试耗尽
         """
-        total_waited = 0
-        wait_sec = _RETRY_INITIAL_WAIT_SEC
-        android_fallback_attempted = False
-        proxy_index = 0
-        
+        routes = _RouteCycle(self.proxy_candidates, ydl_opts)
+        default_client_tried = False
+
         while True:
             try:
                 logger.info(f"正在提取视频信息: {url}")
                 info = self._extract_info(url, ydl_opts)
                 if info is None:
                     raise RuntimeError(f"无法获取视频信息: {url}")
-                
                 return info
-                
             except Exception as e:
                 error_msg = str(e)
 
-                if 'The page needs to be reloaded' in error_msg:
-                    if ydl_opts.get('cookiefile'):
-                        logger.warning(
-                            f"extract_info 命中 page reload，当前 YouTube cookie 可能已失效或不兼容；"
-                            f"建议按 yt-dlp wiki 用无痕窗口单独登录 YouTube 后只导出 youtube.com cookies，"
-                            f"并更新 {self.cookies_file}。将移除 cookie 后重试: {url}"
-                        )
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts.pop('cookiefile', None)
+                without_account = self._after_page_reload(ydl_opts, error_msg, url)
+                if without_account is not None:
+                    ydl_opts = without_account
+                    continue
+
+                if not is_upcoming_event_error(error_msg) and (
+                    self._is_proxy_rotation_error(error_msg) or self._is_media_client_fallback_error(error_msg)
+                ):
+                    other_route = routes.next(error_msg)
+                    if other_route is not None:
+                        ydl_opts = other_route
                         continue
-                    if ydl_opts.get('extractor_args'):
-                        logger.warning(f"extract_info 命中 page reload，移除 player_client 覆写后重试: {url}")
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts.pop('extractor_args', None)
+                    if routes.network_failed:
+                        ydl_opts = routes.wait(error_msg)
+                        continue
+                    if not default_client_tried:
+                        default_client_tried = True
+                        logger.warning(
+                            f"YouTube 信息请求触发 {error_msg[:100]}，"
+                            "自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
+                        )
+                        ydl_opts = self._build_quality_fallback_opts(ydl_opts)
                         continue
 
-                if (
-                    not android_fallback_attempted
-                    and (
-                        self._is_proxy_rotation_error(error_msg)
-                        or self._is_media_client_fallback_error(error_msg)
-                    )
-                ):
-                    if proxy_index + 1 < len(self.proxy_candidates):
-                        proxy_index += 1
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts['proxy'] = self.proxy_candidates[proxy_index]
-                        android_fallback_attempted = False
-                        logger.warning(
-                            "YouTube 信息请求线路失败，切换 downloader 候选出口: %s",
-                            self.proxy_candidates[proxy_index],
-                        )
-                        continue
-                    android_fallback_attempted = True
-                    ydl_opts = self._build_quality_fallback_opts(ydl_opts)
-                    logger.warning(
-                        f"YouTube 信息请求触发 {error_msg[:100]}，"
-                        "自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
-                    )
-                    continue
-                
-                # 预约/首播视频：yt-dlp 在 extract_info 就会抛异常，
-                # 必须在网络重试判断之前检测，否则会被包装为通用 RuntimeError
+                # 预约/首播视频：yt-dlp 在 extract_info 就会抛异常，要与真正的失败区分开
                 if is_upcoming_event_error(error_msg):
                     raise VideoUpcomingError(
                         f"视频为预约/首播状态，尚未开始: {error_msg}"
                     ) from e
-                
-                if not _is_retryable_network_error(error_msg):
-                    # 不可重试（YouTube 限制等），立即失败
-                    raise RuntimeError(f"无法获取视频信息: {url}（{error_msg}）") from e
-                
-                # 可重试的网络错误
-                if total_waited >= _RETRY_MAX_TOTAL_SEC:
-                    raise RuntimeError(
-                        f"网络错误持续 {total_waited // 60} 分钟未恢复，放弃重试。"
-                        f"最后错误: {error_msg}"
-                    ) from e
-                
-                logger.warning(
-                    f"[网络瞬态错误][proxy={ydl_opts.get('proxy', '') or 'DIRECT/env'}] {error_msg[:120]}... "
-                    f"等待 {wait_sec}s 后重试（已等待 {total_waited}s/{_RETRY_MAX_TOTAL_SEC}s）"
-                )
-                time.sleep(wait_sec)
-                total_waited += wait_sec
-                wait_sec = min(wait_sec * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
-    
+                raise RuntimeError(f"无法获取视频信息: {url}（{error_msg}）") from e
+
+    def _attempt_download(self, url: str, ydl_opts: Dict[str, Any]) -> Optional[str]:
+        """下载一次。成功返回 None，失败返回错误信息。已下载的部分留着，下次接着下。"""
+        effective_opts, isolated_cookie = self._materialize_isolated_cookiefile(ydl_opts)
+        ydl_logger = effective_opts.get('logger')
+        if hasattr(ydl_logger, 'reset_last_error'):
+            ydl_logger.reset_last_error()
+        try:
+            with YoutubeDL(effective_opts) as ydl:
+                code = ydl.download([url])
+            if code == 0:
+                return None
+            return getattr(ydl_logger, 'last_error', '') or f"yt-dlp 返回码 {code}"
+        except Exception as exc:
+            logged = getattr(ydl_logger, 'last_error', '')
+            return f"{logged}\n{exc}" if logged and logged not in str(exc) else str(exc)
+        finally:
+            if isolated_cookie is not None:
+                isolated_cookie.unlink(missing_ok=True)
+
+    def _download_with_default_client(self, url: str, ydl_opts: Dict[str, Any], output_dir: Path,
+                                      video_id: str, error_msg: str) -> Optional[str]:
+        """各条线路都被 YouTube 拒绝时，不带账号、用默认 client 再试，最后试一次直连。"""
+        self._clean_partial_downloads(output_dir, video_id)
+        logger.warning(
+            f"YouTube 媒体请求触发 {error_msg[:100]}，自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
+        )
+        fallback_opts = self._build_quality_fallback_opts(ydl_opts)
+        error = self._attempt_download(url, fallback_opts)
+        if error is None or not self._has_configured_route():
+            return error
+        # A configured proxy may reach YouTube HTML but reject the googlevideo media host.
+        logger.warning("默认 client 仍失败，尝试一次显式直连媒体请求")
+        fallback_opts.pop("proxy", None)
+        with _without_http_proxy_env():
+            return self._attempt_download(url, fallback_opts)
+
     def _download_with_retry(self, url: str, ydl_opts: dict, video_id: str) -> None:
-        """下载视频文件，遇到瞬态网络错误时自动等待重试
-        
-        逻辑与 _extract_info_with_retry 相同：可重试错误等待，不可重试错误立即失败。
-        
-        Args:
-            url: 视频 URL
-            ydl_opts: yt-dlp 配置
-            video_id: 视频 ID（用于日志）
-            
+        """下载视频文件，直到成功。
+
+        连不上时立即换下一条线路，全部不通才等待；只要还在往下走就不放弃。
+        YouTube 限制等重试也没用的错误立即失败。
+
         Raises:
             RuntimeError: 不可重试错误或重试耗尽
         """
-        total_waited = 0
-        wait_sec = _RETRY_INITIAL_WAIT_SEC
-        android_fallback_attempted = False
-        direct_fallback_attempted = False
-        proxy_index = 0
-        # 一条线路上去掉的 cookie，换线路后要恢复：有的视频、有的出口必须登录才能下载
-        account_opts = {key: ydl_opts[key] for key in ("cookiefile", "extractor_args") if key in ydl_opts}
-        
+        routes = _RouteCycle(self.proxy_candidates, ydl_opts)
+        output_dir = Path(str(ydl_opts.get("outtmpl", ""))).parent
+        received = self._received_bytes(output_dir, video_id)
+
         while True:
-            isolated_cookie = None
-            ydl_logger = None
-            try:
-                effective_opts, isolated_cookie = self._materialize_isolated_cookiefile(ydl_opts)
-                ydl_logger = effective_opts.get('logger')
-                if hasattr(ydl_logger, 'reset_last_error'):
-                    ydl_logger.reset_last_error()
-                with YoutubeDL(effective_opts) as ydl:
-                    ret_code = ydl.download([url])
-                
-                if ret_code != 0:
-                    error_msg = getattr(ydl_logger, 'last_error', '') or f"yt-dlp 返回码 {ret_code}"
-                    without_cookies = self._drop_refused_cookies(ydl_opts, error_msg)
-                    if without_cookies is not None:
-                        ydl_opts = without_cookies
-                        continue
-                    if (
-                        (
-                            self._is_proxy_rotation_error(error_msg)
-                            or self._is_media_client_fallback_error(error_msg)
-                        )
-                        and proxy_index + 1 < len(self.proxy_candidates)
-                    ):
-                        proxy_index += 1
-                        ydl_opts = {**ydl_opts, **account_opts, 'proxy': self.proxy_candidates[proxy_index]}
-                        android_fallback_attempted = False
-                        direct_fallback_attempted = False
-                        logger.warning(
-                            "YouTube 媒体返回非零错误，切换 downloader 候选出口: %s",
-                            self.proxy_candidates[proxy_index],
-                        )
-                        continue
-                    if _is_retryable_network_error(error_msg):
-                        if total_waited >= _RETRY_MAX_TOTAL_SEC:
-                            raise RuntimeError(
-                                f"下载网络错误持续 {total_waited // 60} 分钟未恢复，放弃重试。"
-                                f"视频: {video_id}，最后错误: {error_msg}"
-                            )
-                        logger.warning(
-                            f"[下载网络错误][proxy={effective_opts.get('proxy', '') or 'DIRECT/env'}] {error_msg[:120]}... "
-                            f"等待 {wait_sec}s 后重试（已等待 {total_waited}s/{_RETRY_MAX_TOTAL_SEC}s）"
-                        )
-                        time.sleep(wait_sec)
-                        total_waited += wait_sec
-                        wait_sec = min(wait_sec * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
-                        continue
-
-                    raise RuntimeError(f"视频下载失败: {error_msg}")
+            error_msg = self._attempt_download(url, ydl_opts)
+            if error_msg is None:
                 return
-                
-            except Exception as e:
-                error_msg = str(e)
-                logged_error = getattr(ydl_logger, 'last_error', '')
-                if logged_error and logged_error not in error_msg:
-                    error_msg = f"{logged_error}\n{error_msg}"
 
-                if 'The page needs to be reloaded' in error_msg:
-                    if ydl_opts.get('cookiefile'):
-                        logger.warning(
-                            f"下载命中 page reload，当前 YouTube cookie 可能已失效或不兼容；"
-                            f"建议按 yt-dlp wiki 用无痕窗口单独登录 YouTube 后只导出 youtube.com cookies，"
-                            f"并更新 {self.cookies_file}。将移除 cookie 后重试: {video_id}"
-                        )
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts.pop('cookiefile', None)
-                        continue
-                    if ydl_opts.get('extractor_args'):
-                        logger.warning(f"下载命中 page reload，移除 player_client 覆写后重试: {video_id}")
-                        ydl_opts = dict(ydl_opts)
-                        ydl_opts.pop('extractor_args', None)
-                        continue
+            same_route = (self._after_page_reload(ydl_opts, error_msg, video_id)
+                          or self._drop_refused_cookies(ydl_opts, error_msg))
+            if same_route:
+                ydl_opts = same_route
+                continue
 
-                without_cookies = self._drop_refused_cookies(ydl_opts, error_msg)
-                if without_cookies is not None:
-                    ydl_opts = without_cookies
-                    continue
+            if not (self._is_proxy_rotation_error(error_msg) or self._is_media_client_fallback_error(error_msg)):
+                raise RuntimeError(f"视频下载失败: {error_msg}")
+            other_route = routes.next(error_msg)
+            if other_route is not None:
+                ydl_opts = other_route
+                continue
+            if not routes.network_failed:
+                error_msg = self._download_with_default_client(url, ydl_opts, output_dir, video_id, error_msg)
+                if error_msg is None:
+                    return
+                raise RuntimeError(f"视频下载失败（默认 client fallback）: {error_msg}")
 
-                if (
-                    not android_fallback_attempted
-                    and (
-                        self._is_proxy_rotation_error(error_msg)
-                        or self._is_media_client_fallback_error(error_msg)
-                    )
-                ):
-                    if proxy_index + 1 < len(self.proxy_candidates):
-                        proxy_index += 1
-                        ydl_opts = {**ydl_opts, **account_opts, 'proxy': self.proxy_candidates[proxy_index]}
-                        android_fallback_attempted = False
-                        direct_fallback_attempted = False
-                        logger.warning(
-                            "YouTube 媒体线路失败，切换 downloader 候选出口: %s",
-                            self.proxy_candidates[proxy_index],
-                        )
-                        continue
-                    android_fallback_attempted = True
-                    outtmpl = str(ydl_opts.get("outtmpl", ""))
-                    output_dir = Path(outtmpl).parent if outtmpl else Path(".")
-                    self._clean_partial_downloads(output_dir, video_id)
-                    fallback_opts = self._build_quality_fallback_opts(ydl_opts)
-                    logger.warning(
-                        f"YouTube 媒体请求触发 {error_msg[:100]}，"
-                        "自动回退到 yt-dlp 默认 client（不使用账号 cookie）"
-                    )
-                    try:
-                        fallback_cookie = None
-                        effective_opts, fallback_cookie = self._materialize_isolated_cookiefile(fallback_opts)
-                        ydl_logger = effective_opts.get('logger')
-                        if hasattr(ydl_logger, 'reset_last_error'):
-                            ydl_logger.reset_last_error()
-                        with YoutubeDL(effective_opts) as ydl:
-                            ret_code = ydl.download([url])
-                        if ret_code == 0:
-                            return
-                        error_msg = getattr(effective_opts.get("logger"), "last_error", "") or f"yt-dlp 返回码 {ret_code}"
-                    finally:
-                        if fallback_cookie is not None:
-                            fallback_cookie.unlink(missing_ok=True)
+            now_received = self._received_bytes(output_dir, video_id)
+            if now_received > received:
+                routes.made_progress()
+            received = now_received
+            ydl_opts = routes.wait(error_msg)
 
-                    # A configured proxy may reach YouTube HTML but reject the
-                    # googlevideo media host. Try one explicit-direct Android
-                    # request before entering the long transient retry loop.
-                    if self._has_configured_route() and not direct_fallback_attempted:
-                        direct_fallback_attempted = True
-                        direct_opts = self._build_quality_fallback_opts(ydl_opts)
-                        direct_opts.pop("proxy", None)
-                        logger.warning("默认 client 仍失败，尝试一次显式直连媒体请求")
-                        try:
-                            fallback_cookie = None
-                            with _without_http_proxy_env():
-                                effective_opts, fallback_cookie = self._materialize_isolated_cookiefile(direct_opts)
-                                ydl_logger = effective_opts.get('logger')
-                                if hasattr(ydl_logger, 'reset_last_error'):
-                                    ydl_logger.reset_last_error()
-                                with YoutubeDL(effective_opts) as ydl:
-                                    ret_code = ydl.download([url])
-                                if ret_code == 0:
-                                    return
-                                error_msg = getattr(effective_opts.get("logger"), "last_error", "") or f"yt-dlp 返回码 {ret_code}"
-                        finally:
-                            if fallback_cookie is not None:
-                                fallback_cookie.unlink(missing_ok=True)
+    @staticmethod
+    def _received_bytes(output_dir: Path, video_id: str) -> int:
+        """这个视频已经下载了多少，用来判断有没有进展。"""
+        return sum(path.stat().st_size for path in output_dir.glob(f"{video_id}.*") if path.is_file())
 
-                    raise RuntimeError(f"视频下载失败（默认 client fallback）: {error_msg}")
-                
-                if not _is_retryable_network_error(error_msg):
-                    raise RuntimeError(
-                        f"视频下载失败: {error_msg}"
-                    ) from e
-                
-                if total_waited >= _RETRY_MAX_TOTAL_SEC:
-                    raise RuntimeError(
-                        f"下载网络错误持续 {total_waited // 60} 分钟未恢复，放弃重试。"
-                        f"视频: {video_id}，最后错误: {error_msg}"
-                    ) from e
-                
-                logger.warning(
-                    f"[下载网络错误] {error_msg[:120]}... "
-                    f"等待 {wait_sec}s 后重试（已等待 {total_waited}s/{_RETRY_MAX_TOTAL_SEC}s）"
-                )
-                time.sleep(wait_sec)
-                total_waited += wait_sec
-                wait_sec = min(wait_sec * _RETRY_BACKOFF_FACTOR, _RETRY_MAX_WAIT_SEC)
-            finally:
-                if isolated_cookie is not None:
-                    isolated_cookie.unlink(missing_ok=True)
-    
     def _download_live_stream(
         self, url: str, output_dir: Path, ydl_opts: dict,
         video_id: str, download_subs: bool, sub_langs: List[str]
@@ -1328,6 +1239,7 @@ class YouTubeDownloader(PlatformDownloader):
             video_id: 视频 ID（用于日志）
         """
         poll_count = 0
+        route, failed_routes = 0, 0  # 线路不通时马上换下一条；每条都不通才等下一次
         wait_started = time.monotonic()
         while True:
             waited = time.monotonic() - wait_started
@@ -1336,15 +1248,17 @@ class YouTubeDownloader(PlatformDownloader):
                     f"直播状态持续不可确认，已等待 {waited / 3600:.1f} 小时，"
                     "停止无限轮询，交由 Watch 后续重试"
                 )
-            poll_count += 1
-            logger.info(
-                f"[直播] 等待直播结束... (第 {poll_count} 次轮询，"
-                f"间隔 {_LIVE_POLL_INTERVAL_SEC}s)"
-            )
-            time.sleep(min(_LIVE_POLL_INTERVAL_SEC, _LIVE_MAX_WAIT_SEC - waited))
-            if time.monotonic() - wait_started >= _LIVE_MAX_WAIT_SEC:
-                continue
-            
+            if failed_routes == 0 or failed_routes >= len(self.proxy_candidates):
+                failed_routes = 0
+                poll_count += 1
+                logger.info(
+                    f"[直播] 等待直播结束... (第 {poll_count} 次轮询，"
+                    f"间隔 {_LIVE_POLL_INTERVAL_SEC}s)"
+                )
+                time.sleep(min(_LIVE_POLL_INTERVAL_SEC, _LIVE_MAX_WAIT_SEC - waited))
+                if time.monotonic() - wait_started >= _LIVE_MAX_WAIT_SEC:
+                    continue
+
             # 重新提取视频信息检查直播状态
             try:
                 check_opts = self._build_video_info_ydl_opts()
@@ -1353,7 +1267,7 @@ class YouTubeDownloader(PlatformDownloader):
                 check_opts['skip_download'] = True
                 check_opts['ignore_no_formats_error'] = True
                 if self.proxy_candidates:
-                    check_opts['proxy'] = self.proxy_candidates[(poll_count - 1) % len(self.proxy_candidates)]
+                    check_opts['proxy'] = self.proxy_candidates[route % len(self.proxy_candidates)]
                 check_opts['extractor_args'] = {'youtube': {'player_client': list(_RESILIENT_DOWNLOAD_PLAYER_CLIENTS)}}
                 
                 info = self._extract_info(url, check_opts)
@@ -1362,12 +1276,14 @@ class YouTubeDownloader(PlatformDownloader):
                 if not is_upcoming_event_error(error_msg) and is_video_permanently_unavailable(error_msg):
                     raise RuntimeError(f"直播视频永久不可用: {e}") from e
                 logger.warning(f"[直播] 轮询状态失败: {e}，继续等待...")
+                route, failed_routes = route + 1, failed_routes + 1
                 continue
 
             if time.monotonic() - wait_started >= _LIVE_MAX_WAIT_SEC:
                 continue
             if info is None:
                 logger.warning("[直播] 轮询返回 None，继续等待...")
+                route, failed_routes = route + 1, failed_routes + 1
                 continue
             if is_restricted_youtube_entry(info.get('availability')):
                 raise RuntimeError(
@@ -1383,8 +1299,10 @@ class YouTubeDownloader(PlatformDownloader):
                     f"[直播] 仍在直播中（live_status={live_status}，"
                     f"当前时长≈{info.get('duration', 0)}s）"
                 )
+                failed_routes = 0
             else:
                 logger.warning(f"[直播] 无法确认直播已结束（live_status={live_status}），继续等待...")
+                route, failed_routes = route + 1, failed_routes + 1
     
     @staticmethod
     def _is_live_fragment_error(error_msg: str) -> bool:

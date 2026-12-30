@@ -23,6 +23,7 @@ from ..models import (
 from ..database import Database
 from ..config import Config, DIRECT_PROXY_SENTINEL
 from ..downloaders import YouTubeDownloader, BaseDownloader, LocalImporter, DirectURLDownloader
+from ..llm.client import MAX_ATTEMPTS, effective_reasoning_effort
 from ..asr import WhisperASR, ASRData, ASRDataSeg, write_srt, write_ass, split_by_llm, ASRPostProcessor
 from ..translator import LLMTranslator
 from ..embedder import FFmpegWrapper
@@ -63,10 +64,8 @@ def _format_llm_context(config: Config, stage: str) -> str:
     credentials = config.get_stage_llm_credentials(stage)
     model = credentials.get("model") or "-"
     endpoint = _redact_endpoint(credentials.get("base_url", "")) or "ENV/default"
-    name = model.lower()
-    if name.startswith(("gpt-", "o", "claude", "gemini-")):
-        return f"{model} | endpoint={endpoint} | reasoning=xhigh (unsupported 时自动回退)"
-    return f"{model} | endpoint={endpoint}"
+    effort = effective_reasoning_effort(model, credentials.get("reasoning_effort", ""))
+    return f"{model} | endpoint={endpoint}" + (f" | reasoning={effort}" if effort else "")
 
 
 def _get_http_session_for_stage(config: Config, stage: str):
@@ -109,13 +108,13 @@ def apply_quick_options(config: Config, options: Optional[Dict[str, Any]]) -> No
     config.asr.language = language
     config.translator.source_language = language
     config.asr.postprocessing.enable_japanese_processing = language in ("", "ja")
+    config.downloader.video_info_translate.enable = False  # 译好的标题只用于投稿，这里用不到
     if not options.get("translate", True):
         # 只要原文字幕：断句、优化和翻译都不调用翻译服务
         config.asr.split.enable = False
         config.translator.llm.optimize.enable = False
         config.translator.skip_translate = True
         config.downloader.scene_identify.enable = False
-        config.downloader.video_info_translate.enable = False
 
 
 class VideoProcessor:
@@ -1042,6 +1041,8 @@ class VideoProcessor:
                         api_key=si_cfg.api_key,
                         base_url=si_cfg.base_url,
                         proxy=self.config.get_stage_proxy_for_client("scene_identify") or "",
+                        # 家用版不为这一步久等：断网时先往下做，听写不需要联网
+                        max_attempts=2 if metadata.get("quick") else MAX_ATTEMPTS,
                     )
                     scene_info = identifier.detect_scene(title, metadata.get('description', ''))
                     self.progress_callback(
@@ -1592,6 +1593,7 @@ class VideoProcessor:
                             base_url=split_creds["base_url"],
                             proxy=self.config.get_stage_proxy_for_client("split") or "",
                             chunk_concurrency=self.config.asr.split.chunk_concurrency,
+                            reasoning_effort=split_creds["reasoning_effort"],
                         )
                         asr_data = splitter.split(asr_data, progress_callback=self._make_component_progress_callback("chunked_split"))
                     else:
@@ -1670,6 +1672,7 @@ class VideoProcessor:
         optimize_model_override: str = "",
         optimize_api_key_override: str = "",
         optimize_base_url_override: str = "",
+        optimize_reasoning_effort: str = "",
     ) -> 'LLMTranslator':
         """
         创建 LLMTranslator 实例（工厂方法）
@@ -1702,6 +1705,8 @@ class VideoProcessor:
             proxy=self.config.get_stage_proxy_for_client("translate") or "",
             optimize_proxy=self.config.get_stage_proxy_for_client("optimize") or "",
             enable_fallback=self.config.translator.llm.enable_fallback,
+            reasoning_effort=trans_creds["reasoning_effort"],
+            optimize_reasoning_effort=optimize_reasoning_effort,
             progress_callback=self._make_component_progress_callback("subtitle_translator"),
         )
     
@@ -1756,6 +1761,7 @@ class VideoProcessor:
                 optimize_model_override=opt_config["model"],
                 optimize_api_key_override=opt_config["api_key"],
                 optimize_base_url_override=opt_config["base_url"],
+                optimize_reasoning_effort=opt_config["reasoning_effort"],
             )
             
             # 调用内部优化方法（OPTIMIZE 阶段独立执行）
@@ -2037,6 +2043,7 @@ class VideoProcessor:
             api_key=split_creds["api_key"],
             base_url=split_creds["base_url"],
             proxy=self.config.get_stage_proxy_for_client("split") or "",
+            reasoning_effort=split_creds["reasoning_effort"],
         )
         
         if not has_speakers:
@@ -2654,6 +2661,7 @@ class VideoProcessor:
         creds = self.config.get_stage_llm_credentials("split")
         return {
             'model': creds['model'],
+            'reasoning_effort': creds['reasoning_effort'],
             'mode': split_cfg.mode,
             'max_words_cjk': split_cfg.max_words_cjk,
             'enable_chunking': split_cfg.enable_chunking,
@@ -2666,6 +2674,7 @@ class VideoProcessor:
         opt_cfg = self.config.translator.llm.optimize
         return {
             'model': opt_config['model'],
+            'reasoning_effort': opt_config['reasoning_effort'],
             'batch_size': opt_config['batch_size'],
             'thread_num': opt_config['thread_num'],
             'custom_prompt': opt_cfg.custom_prompt or '',
@@ -2677,6 +2686,7 @@ class VideoProcessor:
         llm_cfg = self.config.translator.llm
         return {
             'model': creds['model'],
+            'reasoning_effort': creds['reasoning_effort'],
             'enable_reflect': llm_cfg.enable_reflect,
             'batch_size': llm_cfg.batch_size,
             'thread_num': llm_cfg.thread_num,

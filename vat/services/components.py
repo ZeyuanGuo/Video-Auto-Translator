@@ -72,9 +72,10 @@ def model_ready(name: str, models_dir: Path) -> bool:
     return name in _MODELS and not missing_files(model_files(name), Path(models_dir) / name)
 
 
-def download_model(name: str, models_dir: Path, progress: Progress, cancelled: Callable[[], bool]) -> Path:
+def download_model(name: str, models_dir: Path, progress: Progress, cancelled: Callable[[], bool],
+                   notify: Callable[[str], None] = lambda text: None) -> Path:
     directory = Path(models_dir) / name
-    fetch_all(model_files(name), directory, progress, cancelled)
+    fetch_all(model_files(name), directory, progress, cancelled, notify)
     return directory
 
 
@@ -114,10 +115,11 @@ class GpuComponents:
         if str(self.directory) not in current.split(os.pathsep):
             os.environ[variable] = str(self.directory) + (os.pathsep + current if current else "")
 
-    def install(self, progress: Progress, cancelled: Callable[[], bool]) -> None:
+    def install(self, progress: Progress, cancelled: Callable[[], bool],
+                notify: Callable[[str], None] = lambda text: None) -> None:
         path, size, sha256 = _GPU_PACKAGES[_PLATFORM]
         package = RemoteFile(path.rsplit("/", 1)[-1], size, sha256, tuple(host + path for host in _PACKAGE_HOSTS))
-        fetch_all([package], self._downloads, progress, cancelled)
+        fetch_all([package], self._downloads, progress, cancelled, notify)
         unpacked = self.directory.with_name(self.directory.name + "-新")
         shutil.rmtree(unpacked, ignore_errors=True)
         unpacked.mkdir(parents=True)

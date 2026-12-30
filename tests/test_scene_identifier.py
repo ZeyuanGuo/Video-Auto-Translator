@@ -12,6 +12,7 @@ def _make_identifier():
     identifier.api_key = ""
     identifier.base_url = ""
     identifier.proxy = ""
+    identifier.max_attempts = 2
     identifier.scenes_config = {
         "default_scene": "chatting",
         "scenes": [
@@ -131,7 +132,7 @@ class TestSceneIdentifierDetectScene:
         identifier = _make_identifier()
         captured = {}
 
-        def fake_call_llm(*, messages, model, temperature, api_key, base_url, proxy):
+        def fake_call_llm(*, messages, model, temperature, api_key, base_url, proxy, max_attempts):
             captured["messages"] = messages
             return "chatting"
 

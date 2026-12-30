@@ -204,7 +204,7 @@ async function showVideos() {
 
 async function showState() {
     const state = await api("/api/setup/state");
-    if (!state.environment.ready) { location.replace("/start"); return; }
+    if (!state.environment.ready) { location.replace("/start?wait=1"); return; }
     freeBytes = state.free_bytes;
     const missing = state.storage !== "ready";
     $("storage").hidden = !missing;

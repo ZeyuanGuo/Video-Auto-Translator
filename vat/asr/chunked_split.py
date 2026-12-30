@@ -47,6 +47,7 @@ class ChunkedSplitter:
         base_url: str = "",
         proxy: str = "",
         chunk_concurrency: int = 3,
+        reasoning_effort: str = "",
     ):
         """
         初始化分块断句器
@@ -82,6 +83,7 @@ class ChunkedSplitter:
         self.api_key = api_key
         self.base_url = base_url
         self.proxy = proxy
+        self.reasoning_effort = reasoning_effort
         self.chunk_concurrency = int(chunk_concurrency)
         
         # 验证参数合理性
@@ -167,6 +169,7 @@ class ChunkedSplitter:
                     base_url=self.base_url,
                     proxy=self.proxy,
                     segments=[seg.text for seg in source],
+                    reasoning_effort=self.reasoning_effort,
                 )
                 return self._realign_timestamps(ASRData(source), split_texts).segments
             except Exception as exc:

@@ -1161,9 +1161,11 @@ def _make_translator_for_preview(config: Config) -> LLMTranslator:
         optimize_model=optimize_cfg["model"],
         optimize_api_key=optimize_cfg["api_key"],
         optimize_base_url=optimize_cfg["base_url"],
-            proxy=config.get_stage_proxy_for_client("translate") or "",
-            optimize_proxy=config.get_stage_proxy_for_client("optimize") or "",
+        proxy=config.get_stage_proxy_for_client("translate") or "",
+        optimize_proxy=config.get_stage_proxy_for_client("optimize") or "",
         enable_fallback=config.translator.llm.enable_fallback,
+        reasoning_effort=translate_creds["reasoning_effort"],
+        optimize_reasoning_effort=optimize_cfg["reasoning_effort"],
     )
 
 
@@ -1200,6 +1202,7 @@ def build_prompt_preview(stage: str, overrides: Optional[Dict[str, Any]] = None)
             api_key=split_creds["api_key"],
             base_url=split_creds["base_url"],
             proxy=config.get_stage_proxy_for_client("split") or "",
+            reasoning_effort=split_creds["reasoning_effort"],
         )
     elif stage == "translate":
         default = _DEFAULT_PREVIEW_INPUTS["translate"]

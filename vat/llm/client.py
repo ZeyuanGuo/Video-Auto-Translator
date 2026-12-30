@@ -23,7 +23,6 @@ from tenacity import (
     RetryCallState,
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_random_exponential,
 )
 
@@ -46,6 +45,14 @@ _VERTEX_TOKEN_HTTP_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 _DIRECT_PROXY_SENTINEL = "__VAT_DIRECT__"
 
 logger = setup_logger("llm_client")
+
+_DEFAULT_REASONING_EFFORT = "xhigh"  # 没有单独设置思考强度时，对支持的模型使用
+MAX_ATTEMPTS = 10
+
+
+def _request_timeout() -> httpx.Timeout:
+    """一次请求最多等多久。网络中途断开时连接可能一直没有动静，等满这个时间才会重试。"""
+    return httpx.Timeout(float(os.getenv("VAT_LLM_REQUEST_TIMEOUT") or 600), connect=15.0)
 
 
 def reset_llm_runtime_state() -> None:
@@ -105,6 +112,11 @@ def _extract_message_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     raise ValueError(f"当前仅支持字符串消息内容，实际类型: {type(content).__name__}")
+
+
+def effective_reasoning_effort(model: str, configured: str = "") -> str:
+    """这个模型实际会用的思考强度：优先用设置里的，没有设置时支持的模型用最高，其余不传。"""
+    return configured or (_DEFAULT_REASONING_EFFORT if _model_supports_reasoning_effort(model) else "")
 
 
 def _model_supports_reasoning_effort(model: str) -> bool:
@@ -635,11 +647,13 @@ def get_or_create_client(api_key: str = "", base_url: str = "", proxy: str = "")
     if registry_key not in _client_registry:
         with _registry_lock:
             if registry_key not in _client_registry:
-                client_kwargs = dict(base_url=effective_url, api_key=effective_key)
+                timeout = _request_timeout()
+                # 重试统一由 call_llm 负责并写进日志；SDK 自带的重试看不见，还会把等待时间变成三倍
+                client_kwargs = dict(base_url=effective_url, api_key=effective_key, timeout=timeout, max_retries=0)
                 if direct:
                     client_kwargs["http_client"] = httpx.Client(
                         trust_env=False,
-                        timeout=openai.DEFAULT_TIMEOUT,
+                        timeout=timeout,
                         limits=openai.DEFAULT_CONNECTION_LIMITS,
                     )
                     logger.debug(f"Created direct LLM client for: {effective_url}")
@@ -649,7 +663,7 @@ def get_or_create_client(api_key: str = "", base_url: str = "", proxy: str = "")
                     # 否则 httpx 裸默认值（pool_timeout=5s）会导致高并发下 PoolTimeout
                     client_kwargs["http_client"] = httpx.Client(
                         proxy=effective_proxy,
-                        timeout=openai.DEFAULT_TIMEOUT,
+                        timeout=timeout,
                         limits=openai.DEFAULT_CONNECTION_LIMITS,
                     )
                     logger.debug(f"Created LLM client for: {effective_url} (proxy: {effective_proxy})")
@@ -683,7 +697,7 @@ def _is_worth_retrying(exc: BaseException) -> bool:
 
 @memoize(get_llm_cache, expire=3600, typed=True)
 @retry(
-    stop=stop_after_attempt(10),
+    stop=lambda state: state.attempt_number >= state.kwargs.get("max_attempts", MAX_ATTEMPTS),
     wait=wait_random_exponential(multiplier=1, min=5, max=60),
     retry=retry_if_exception(_is_worth_retrying),
     before_sleep=before_sleep_log,
@@ -695,6 +709,8 @@ def call_llm(
     api_key: str = "",
     base_url: str = "",
     proxy: str = "",
+    reasoning_effort: str = "",
+    max_attempts: int = MAX_ATTEMPTS,
     **kwargs: Any,
 ) -> Any:
     """Call LLM API with automatic caching.
@@ -706,6 +722,8 @@ def call_llm(
         api_key: Per-call API key override (empty = use global)
         base_url: Per-call base URL override (empty = use global)
         proxy: Per-call proxy override (empty = use env vars)
+        reasoning_effort: 思考强度，例如 low；留空时支持的模型用最高
+        max_attempts: 临时故障时最多请求几次；结果可有可无的调用应当少试几次（必须用关键字传入）
         **kwargs: Additional parameters for API call
 
     Returns:
@@ -737,8 +755,9 @@ def call_llm(
             kwargs["extra_body"].setdefault("thinking", {"type": "disabled"})
 
         request_kwargs = dict(kwargs)
-        if _model_supports_reasoning_effort(model):
-            request_kwargs.setdefault("reasoning_effort", "xhigh")
+        effort = effective_reasoning_effort(model, reasoning_effort)
+        if effort:
+            request_kwargs["reasoning_effort"] = effort
         try:
             response = client.chat.completions.create(
                 model=model,
@@ -757,11 +776,12 @@ def call_llm(
             if (
                 _llm_error_status_code(exc) == 524
                 and "reasoning_effort" in request_kwargs
+                and not reasoning_effort  # 设置里指定的强度不去掉：服务的默认强度可能反而更高
             ):
                 logger.warning(
-                    "LLM 网关返回 HTTP 524，移除可选 reasoning_effort=xhigh 后重试 "
+                    "LLM 网关返回 HTTP 524，移除可选 reasoning_effort=%s 后重试 "
                     "（model=%s；仅本次请求回退）",
-                    model,
+                    effort, model,
                 )
                 request_kwargs.pop("reasoning_effort", None)
                 response = client.chat.completions.create(
@@ -774,8 +794,8 @@ def call_llm(
                 raise
             else:
                 logger.warning(
-                    "LLM 服务端不支持 reasoning_effort=xhigh，移除可选参数后重试（model=%s）",
-                    model,
+                    "LLM 服务端不支持 reasoning_effort=%s，移除可选参数后重试（model=%s）",
+                    effort, model,
                 )
                 request_kwargs.pop("reasoning_effort", None)
                 response = client.chat.completions.create(

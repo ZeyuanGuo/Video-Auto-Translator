@@ -2,6 +2,7 @@
 import yaml
 from pathlib import Path
 from typing import Dict, Any, Optional
+from vat.llm.client import MAX_ATTEMPTS
 from vat.llm.facade import call_text_llm
 from vat.utils.logger import setup_logger
 
@@ -13,7 +14,8 @@ SCENES_CONFIG_PATH = Path(__file__).parent / "scenes.yaml"
 class SceneIdentifier:
     """场景识别器，基于 LLM 判断视频场景"""
     
-    def __init__(self, model: str = "gpt-4o-mini", api_key: str = "", base_url: str = "", proxy: str = ""):
+    def __init__(self, model: str = "gpt-4o-mini", api_key: str = "", base_url: str = "", proxy: str = "",
+                 max_attempts: int = MAX_ATTEMPTS):
         """
         初始化场景识别器
         
@@ -22,11 +24,13 @@ class SceneIdentifier:
             api_key: API Key 覆写（空=使用全局配置）
             base_url: Base URL 覆写（空=使用全局配置）
             proxy: 代理地址覆写（空=使用环境变量）
+            max_attempts: 连不上时最多试几次，之后使用默认场景
         """
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
         self.proxy = proxy
+        self.max_attempts = max_attempts
         self.scenes_config = self._load_scenes_config()
     
     def _load_scenes_config(self) -> Dict[str, Any]:
@@ -75,6 +79,7 @@ class SceneIdentifier:
                 api_key=request["api_key"],
                 base_url=request["base_url"],
                 proxy=request["proxy"],
+                max_attempts=self.max_attempts,
             )
             scene_id = scene_id.lower()
             

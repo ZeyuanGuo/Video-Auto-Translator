@@ -138,6 +138,36 @@ class TestConfigFromDict:
         assert config.get_stage_llm_credentials("split")["model"] == "global-model"
         assert config.get_stage_llm_credentials("translate")["model"] == "global-model"
 
+    def test_each_stage_has_its_own_model_and_thinking_level(self):
+        config = Config.from_dict(_minimal_config_dict(
+            asr={"split": {"model": "splitter", "reasoning_effort": "low"}},
+            translator={"llm": {"model": "writer", "optimize": {"model": "checker", "reasoning_effort": "low"}}},
+        ))
+        chosen = {stage: (lambda item: (item["model"], item["reasoning_effort"]))(config.get_stage_llm_credentials(stage))
+                  for stage in ("split", "optimize", "translate")}
+        assert chosen == {"split": ("splitter", "low"), "optimize": ("checker", "low"), "translate": ("writer", "")}
+        assert config.get_optimize_effective_config()["reasoning_effort"] == "low"
+
+    def test_optimize_inherits_the_thinking_level_of_translation(self):
+        config = Config.from_dict(_minimal_config_dict(translator={"llm": {"reasoning_effort": "medium"}}))
+        assert config.get_stage_llm_credentials("optimize")["reasoning_effort"] == "medium"
+
+    @pytest.mark.parametrize("overrides", [
+        {"asr": {"split": {"reasoning_effort": "lowest"}}},
+        {"translator": {"llm": {"reasoning_effort": "lowest"}}},
+        {"translator": {"llm": {"optimize": {"reasoning_effort": "lowest"}}}},
+        {"llm": {"request_timeout": 3}},
+    ])
+    def test_wrong_thinking_level_or_timeout_is_refused(self, overrides):
+        with pytest.raises(ValueError, match="reasoning_effort|request_timeout"):
+            Config.from_dict(_minimal_config_dict(**overrides))
+
+    def test_request_timeout_reaches_the_client(self, monkeypatch):
+        from vat.llm.client import _request_timeout
+        monkeypatch.setenv("VAT_LLM_REQUEST_TIMEOUT", "")
+        Config.from_dict(_minimal_config_dict(llm={"request_timeout": 120}))
+        assert _request_timeout().read == 120
+
     def test_stage_llm_availability_uses_stage_credentials_when_global_is_empty(self, monkeypatch):
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("OPENAI_BASE_URL", raising=False)

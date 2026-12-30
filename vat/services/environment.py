@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from ..utils import hardware
-from ..utils.downloads import DownloadCancelled, DownloadError, NotEnoughSpace, damaged_files
+from ..utils.downloads import DownloadCancelled, DownloadError, NetworkProblem, NotEnoughSpace, damaged_files
 from ..utils.logger import setup_logger
 from .components import GpuComponents, download_model, model_files, model_ready
 from .home_config import record_path, update_settings
@@ -26,6 +26,7 @@ logger = setup_logger("environment")
 _MIN_FREE_BYTES = 3 * 1024 ** 3
 _GPU_COMPONENTS_BYTES = 2 * 1024 ** 3  # 下载包和解压出来的文件会同时存在
 _TRY_AGAIN = "点“检查并修复”，就能用上显卡"
+_AUTO_RETRY_SEC = 120  # 因为网络没有准备好时，隔这么久自动再试
 
 
 @dataclass
@@ -35,6 +36,9 @@ class Step:
     state: str = "waiting"  # waiting、working、done、skipped、failed
     message: str = ""
     percent: Optional[int] = None
+
+
+_AFTER = "，"  # 已下载多少，后面跟着对剩余时间的估计；失败时只留下前半句
 
 
 class _Progress:
@@ -55,8 +59,13 @@ class _Progress:
         started, first = self._recent[0]
         if now - started > 5 and done > first and done < total:
             minutes = (total - done) * (now - started) / (done - first) / 60
-            text += ("，马上就好" if minutes < 1.5 else f"，大约还要 {round(minutes)} 分钟" if minutes < 90
-                     else "，现在网速比较慢，可以先去做别的事，下载会一直继续")
+            text += (_AFTER + "马上就好" if minutes < 1.5 else f"{_AFTER}大约还要 {round(minutes)} 分钟" if minutes < 90
+                     else _AFTER + "现在网速比较慢，可以先去做别的事，下载会一直继续")
+        self.step.message = text
+
+    def notify(self, text: str) -> None:
+        """临时情况，例如正在重新连接。恢复下载后会被新的进度替换。"""
+        self._recent.clear()
         self.step.message = text
 
 
@@ -72,6 +81,9 @@ class Environment:
         self._record_path = record_path(self.data_dir)
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._waiting = False  # 因为网络没有准备好，在等下一次自动重试
+        self._wake = threading.Event()
+        self._repair_next = False
         self._cancel = threading.Event()
         self._without_gpu = threading.Event()  # 使用者不想等显卡组件
         self._checked_models: Set[str] = set()  # 这一轮已经核对过内容的模型
@@ -85,7 +97,7 @@ class Environment:
 
     @property
     def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return self._thread is not None and self._thread.is_alive() and not self._waiting
 
     def ready(self) -> bool:
         """上次准备的结果是否仍然有效：模型完整，显卡没有换过。"""
@@ -124,12 +136,20 @@ class Environment:
         with self._lock:
             if self.running or (not repair and self.ready()):
                 return
-            self.steps, self.error = [], ""
-            self._cancel.clear()
-            self._without_gpu.clear()
-            self._checked_models.clear()
+            self._reset()
+            if self._waiting:  # 不等了，现在就试
+                self._waiting, self._repair_next = False, repair
+                self._wake.set()
+                return
             self._thread = threading.Thread(target=self._run, args=(repair,), daemon=True, name="prepare")
             self._thread.start()
+
+    def _reset(self) -> None:
+        self.steps, self.error = [], ""
+        self._wake.clear()
+        self._cancel.clear()
+        self._without_gpu.clear()
+        self._checked_models.clear()
 
     def use_processor_now(self) -> None:
         """不等显卡组件了，先用处理器。已经下载的部分留着，以后可以接着下。"""
@@ -137,14 +157,33 @@ class Environment:
 
     def stop(self) -> None:
         self._cancel.set()
+        self._wake.set()
         if self._thread:
             self._thread.join(15)
 
     def _run(self, repair: bool) -> None:
+        while self._attempt(repair):
+            self._wake.wait(_AUTO_RETRY_SEC)
+            with self._lock:
+                self._wake.clear()
+                if self._cancel.is_set():
+                    self._waiting = False
+                    return
+                repair = self._repair_next and not self._waiting
+                if self._waiting:  # 时间到了，没有人点“重试”
+                    self._reset()
+                    self._waiting = False
+
+    def _attempt(self, repair: bool) -> bool:
+        """准备一次。返回要不要过一会儿自动再试。"""
+        try_later = False
         try:
             self._prepare(repair)
         except DownloadCancelled:
             self.error = "已停止。"
+        except NetworkProblem as exc:
+            try_later = True
+            self.error = f"{exc}过两分钟会自动再试，也可以现在点“重试”。已下载的部分会保留。"
         except DownloadError as exc:
             self.error = str(exc)
         except OSError:
@@ -157,6 +196,10 @@ class Environment:
             for step in self.steps:
                 if step.state == "working":
                     step.state = "failed"
+                    if step.percent is not None:
+                        step.message = step.message.split(_AFTER)[0]
+        self._waiting = try_later
+        return try_later
 
     def _step(self, key: str, title: str, message: str = "") -> Step:
         for step in self.steps:
@@ -236,8 +279,9 @@ class Environment:
             return False
         step = self._step("gpu", "下载显卡组件", "有了它，识别速度能快好几倍")
         try:
+            progress = _Progress(step)
             self.gpu_components.install(
-                _Progress(step), lambda: self._cancel.is_set() or self._without_gpu.is_set())
+                progress, lambda: self._cancel.is_set() or self._without_gpu.is_set(), progress.notify)
         except DownloadCancelled:
             if self._cancel.is_set():
                 raise
@@ -277,7 +321,8 @@ class Environment:
         step = self._step("model", "下载语音识别模型", "它负责把视频里的声音变成文字")
         if repair:
             self._remove_damaged(name)
-        download_model(name, self.models_dir, _Progress(step), self._cancel.is_set)
+        progress = _Progress(step)
+        download_model(name, self.models_dir, progress, self._cancel.is_set, progress.notify)
 
     def _replace_damaged(self, name: str) -> bool:
         """试跑不通过时核对模型内容，坏了就重新下载。返回是否换过文件。"""

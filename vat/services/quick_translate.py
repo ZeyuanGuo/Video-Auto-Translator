@@ -157,6 +157,8 @@ def describe(db: Database, jobs, config: Config, video_id: str, history: Optiona
         position = shown.index(name) + 1 if name in shown else len(shown)
         result["percent"] = max(1, min(99, int(job.progress * 100)))
         result["message"] = "正在停止…" if job.cancel_requested else f"第 {position} 步，共 {len(shown)} 步：{name}"
+        if not job.cancel_requested and _retrying_translation(jobs, job):
+            result["message"] += "。连不上翻译服务，正在重试，请检查电脑能不能正常上网"
     elif lost:
         result["problem"] = {"can_continue": True, "continue_label": "补做", "action": None, "detail": "",
                              "message": "处理好的文件不在了，可能被删除或移走了。点“补做”重新生成。"}
@@ -181,6 +183,12 @@ def recent(db: Database, jobs, config: Config, limit: int = 10) -> List[Dict[str
     jobs._refresh_stale_running_jobs()
     history = jobs.list_jobs(limit=200)
     return [describe(db, jobs, config, video.id, history) for video in videos[:limit]]
+
+
+def _retrying_translation(jobs, job) -> bool:
+    """最近一行日志是翻译服务连不上：重试成功后会有新的日志。"""
+    lines = [line for line in jobs.get_log_content(job.job_id, tail_lines=3) if line.strip()]
+    return bool(lines) and bool(re.search(r"LLM 瞬态错误.*(APIConnectionError|APITimeoutError)", lines[-1]))
 
 
 def _visible(steps, options) -> List[str]:

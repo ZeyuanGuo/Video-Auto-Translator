@@ -543,7 +543,7 @@ class FFmpegWrapper:
                 cmd=[
                     'ffmpeg', '-i', str(video_path),
                     '-vf', f"{vf},{self._EVEN_SIZE}",
-                    *self._cpu_encoder_params(encode_options["crf"]),
+                    *self._cpu_encoder_params(encode_options["crf"], encode_options["video_codec"]),
                     '-c:a', self._mp4_audio_codec(video_path, output_path, encode_options["audio_codec"]),
                     '-movflags', '+faststart',
                     '-y', str(output_path),
@@ -558,10 +558,11 @@ class FFmpegWrapper:
     _EVEN_SIZE = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
     @staticmethod
-    def _cpu_encoder_params(crf: int) -> List[str]:
+    def _cpu_encoder_params(crf: int, video_codec: str) -> List[str]:
         """处理器编码统一用 H.264：任何播放器都能放，速度也最快。"""
-        # 配置里的 crf 是给 H.265 用的，同等画质下 H.264 的数值要低 5 左右
-        return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(min(23, max(18, crf - 5))), '-pix_fmt', 'yuv420p']
+        if video_codec not in ('h264', 'libx264'):
+            crf = min(23, max(18, crf - 5))  # 数值是给 H.265 等格式定的，同等画质下 H.264 要低 5 左右
+        return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(crf), '-pix_fmt', 'yuv420p']
 
     @staticmethod
     def _mp4_audio_codec(video_path: Path, output_path: Path, audio_codec: str) -> str:
@@ -1540,7 +1541,7 @@ class FFmpegWrapper:
             gpu_id=None,
             cmd=[
                 'ffmpeg', '-i', str(video_path), '-vf', f"{vf},{self._EVEN_SIZE}", '-af', af,
-                *self._cpu_encoder_params(crf=25),
+                *self._cpu_encoder_params(25, "hevc"),
                 '-c:a', 'aac', '-movflags', '+faststart', '-y', str(output_path),
             ],
         )

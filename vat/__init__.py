@@ -8,5 +8,5 @@ v0.2.0 - 集成 VideoCaptioner 核心技术
 - 反思翻译机制
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 __author__ = "VAT Team"
