@@ -88,6 +88,26 @@ class _FakeBiliClient:
 
 
 class TestUploadContracts:
+    def test_submit_waits_longer_than_biliup_default(self, monkeypatch):
+        """biliup 提交稿件只等 5 秒，网络慢时传完的视频会作废。用真的 biliup 验证等待时间确实放宽。"""
+        import requests
+        from vat.uploaders import bilibili
+
+        waited = []
+
+        def record(self, request, timeout=None, **kwargs):
+            waited.append((request.url.split("?")[0], timeout))
+            raise requests.exceptions.ReadTimeout("slow")
+
+        monkeypatch.setattr("requests.adapters.HTTPAdapter.send", record)
+        client = bilibili._open_biliup(bilibili.Data())
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            client._BiliBili__session.post("https://member.bilibili.com/x/vu/web/add", timeout=5)
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            client.submit_web()
+
+        assert waited and all(seconds >= 60 for _, seconds in waited)
+
     def test_upload_requires_lock_db_path(self, tmp_path, monkeypatch):
         uploader = _make_uploader(tmp_path)
         uploader.lock_db_path = ""

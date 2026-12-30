@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from .base import BaseUploader
 from vat.config import DIRECT_PROXY_SENTINEL
 from vat.storage import storage_for_file
@@ -27,6 +30,25 @@ _HTTP_PROXY_ENV_VARS = (
 )
 _NO_PROXY_ENV_VARS = ("NO_PROXY", "no_proxy")
 _proxy_env_lock = threading.RLock()
+
+
+_MIN_REQUEST_TIMEOUT_SEC = 60
+
+
+class _PatientAdapter(HTTPAdapter):
+    """biliup 的多数请求只等 5 秒。网络慢时会在提交稿件这一步超时，已经传完的视频作废，也不知道稿件建成没有。"""
+
+    def send(self, request, timeout=None, **kwargs):
+        return super().send(request, timeout=max(timeout or 0, _MIN_REQUEST_TIMEOUT_SEC), **kwargs)
+
+
+def _open_biliup(data):
+    """创建 biliup 客户端，并让它的请求至少等 _MIN_REQUEST_TIMEOUT_SEC 秒。"""
+    client = BiliBili(data)
+    session = getattr(client, "_BiliBili__session", None)
+    if session is not None:
+        session.mount("https://", _PatientAdapter(max_retries=Retry(total=5)))
+    return client
 
 
 @contextmanager
@@ -280,7 +302,7 @@ class BilibiliUploader(BaseUploader):
                 data.dynamic = dynamic
             
             with self._upload_lock("upload"), _without_http_proxy_env(getattr(self, "proxy", None)):
-                with BiliBili(data) as bili:
+                with _open_biliup(data) as bili:
                     # 登录（biliup 要求原始 JSON 结构，含 cookie_info/token_info）
                     bili.login_by_cookies(self._raw_cookie_data)
                     if 'access_token' in self.cookie_data:
@@ -1616,7 +1638,7 @@ class BilibiliUploader(BaseUploader):
 
             with self._upload_lock("_upload_replacement_file"):
                 with _without_http_proxy_env(getattr(self, "proxy", None)):
-                    with BiliBili(video_part) as bili:
+                    with _open_biliup(video_part) as bili:
                         bili.login_by_cookies(self._raw_cookie_data)
 
                         new_video_path = Path(new_video_path)
