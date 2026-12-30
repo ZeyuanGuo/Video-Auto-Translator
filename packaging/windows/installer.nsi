@@ -27,14 +27,14 @@ VIAddVersionKey /LANG=2052 "FileDescription" "视频翻译安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 
-!define MUI_ICON "${STAGE}\app.ico"
+!define MUI_ICON "${STAGE}\..\setup.ico" ; 与程序的图标不同，桌面上不会点错
 !define MUI_UNICON "${STAGE}\app.ico"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${STAGE}\..\side.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
 !define MUI_WELCOMEPAGE_TITLE "安装“视频翻译”"
 !define MUI_WELCOMEPAGE_TEXT "给外语视频自动加上中文字幕。$\r$\n$\r$\n点“安装”，等几分钟就好，中途不需要做任何选择。$\r$\n$\r$\n以前装过也没关系：重新安装会修复或更新程序，已有的视频和设置都会保留。"
 !define MUI_FINISHPAGE_TITLE "安装好了"
-!define MUI_FINISHPAGE_TEXT "以后双击桌面上的“视频翻译”图标就能打开。$\r$\n$\r$\n第一次打开会自动下载需要的文件，请保持电脑联网。"
+!define MUI_FINISHPAGE_TEXT "以后双击桌面上的“视频翻译”图标就能打开。$\r$\n$\r$\n第一次打开会自动下载需要的文件，请保持电脑联网。$\r$\n$\r$\n如果浏览器先显示它自己的欢迎页，按提示点完，就能看到“视频翻译”的网页。"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "现在打开"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenProgram
@@ -45,10 +45,11 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "将删除程序，以及能重新下载的文件。您的视频和设置会保留。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "将删除程序。您的视频和设置会保留。$\r$\n下载好的识别模型要不要一起删，稍后会问您。"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
+SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9 ; 默认的宋体字小、行距挤
 
 Var Roomiest
 Var RoomiestFree
@@ -263,7 +264,7 @@ Section
     Call InstallFailed
   ${EndIf}
   SetDetailsPrint both
-  DetailPrint "正在检查程序，大约半分钟"
+  DetailPrint "正在检查程序，可能要几分钟，请不要关闭这个窗口"
   SetDetailsPrint none
   SetOutPath "$INSTDIR\app"
   ClearErrors
@@ -305,7 +306,7 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
-; ---- 卸载：删掉程序和能重新下载的文件，保留视频和设置 ----
+; ---- 卸载：删掉程序，保留视频和设置；模型和显卡组件由使用者决定 ----
 
 Section "Uninstall"
   Call un.StopProgram

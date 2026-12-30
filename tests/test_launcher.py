@@ -256,6 +256,22 @@ def test_early_failures_are_explained_in_chinese(places, monkeypatch, tmp_path):
     assert "ZeroDivisionError" in (tmp_path / "settings" / "出错详情.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("quiet, answer, kept", [(False, False, True), (False, True, False), (True, None, False)])
+def test_uninstall_asks_before_deleting_models(monkeypatch, tmp_path, quiet, answer, kept):
+    """模型有几百 MB，重新安装时还要再下，删不删由使用者决定；视频和设置总是留下。"""
+    monkeypatch.setenv("VAT_DATA_DIR", str(tmp_path))
+    ensure_home_config(tmp_path)
+    for name in ("models/small", "components", "work", "videos"):
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "file.bin").write_bytes(b"x" * 1000)
+    asked = []
+    monkeypatch.setattr(launcher, "message_box", lambda text, question=False: asked.append(question) or answer)
+    assert launcher.before_uninstall(quiet) == 0
+    assert (tmp_path / "models/small/file.bin").exists() is (tmp_path / "components/file.bin").exists() is kept
+    assert (tmp_path / "videos/file.bin").exists() and config_path(tmp_path).exists() and not (tmp_path / "work").exists()
+    assert asked == ([] if quiet else [True, False])
+
+
 def test_installer_can_check_the_program():
     run = lambda **env: subprocess.run([sys.executable, "-m", "vat.launcher", "--check"], cwd=ROOT, timeout=60,
                                        capture_output=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": "", **env}).returncode

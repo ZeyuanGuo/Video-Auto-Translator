@@ -122,7 +122,7 @@ def install_ffmpeg(stage: Path, cache: Path) -> None:
 
 
 def draw_pictures(stage: Path) -> None:
-    """程序图标，以及安装界面左侧的图片。"""
+    """程序和安装程序的图标，以及安装界面左侧的图片。"""
     from PIL import Image, ImageDraw
     size = 256
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -132,6 +132,14 @@ def draw_pictures(stage: Path) -> None:
     draw.rounded_rectangle((48, 184, 208, 200), 8, fill="white")
     draw.rounded_rectangle((80, 212, 176, 226), 7, fill=(255, 255, 255, 190))
     image.save(stage / "app.ico", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+
+    setup = image.copy()  # 安装程序：同样的图案，右下角加一个向下的箭头
+    draw = ImageDraw.Draw(setup)
+    draw.ellipse((118, 118, 254, 254), fill=(255, 255, 255))
+    draw.ellipse((126, 126, 246, 246), fill=(18, 160, 92))
+    draw.rounded_rectangle((174, 146, 198, 196), 6, fill="white")
+    draw.polygon([(148, 184), (224, 184), (186, 226)], fill="white")
+    setup.save(stage.parent / "setup.ico", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
     side = Image.new("RGB", (164 * 2, 314 * 2), (232, 240, 255))
     side.paste(image.resize((176, 176)), (76, 90), image.resize((176, 176)))

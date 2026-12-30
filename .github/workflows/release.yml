@@ -1,4 +1,4 @@
-# 推送 v版本号 标签时，生成 Windows 安装包并放到 Releases
+# 推送 v版本号 标签时，生成 Windows 安装包并放到 Releases；手动运行时只生成，不发布，用来在发布前测试
 name: release
 on:
   push:
@@ -26,6 +26,13 @@ jobs:
         run: grep -qx "__version__ = \"${GITHUB_REF_NAME#v}\"" vat/__init__.py
       - name: 生成安装包
         run: python packaging/windows/build.py --output dist
+      - name: 保存安装包供测试
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VAT-Setup
+          path: dist/VAT-Setup-*
+          retention-days: 14
       - name: 发布
         if: github.ref_type == 'tag'
         env:

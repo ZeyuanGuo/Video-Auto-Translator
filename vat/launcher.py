@@ -447,12 +447,18 @@ def stop_app() -> int:
 
 
 def before_uninstall(quiet: bool) -> int:
-    """删除模型、显卡组件和临时文件，视频、设置和处理记录留下，并告诉使用者在哪。"""
+    """删除临时文件，模型和显卡组件由使用者决定；视频、设置和处理记录留下，并告诉使用者在哪。"""
     import shutil
     data = remembered_data_dir()
     if data and (data / "config.yaml").exists():
-        for name in ("models", "components", "cache", "work", "tmp"):
-            shutil.rmtree(data / name, ignore_errors=True)
+        downloaded = [data / name for name in ("models", "components")]
+        size = sum(item.stat().st_size for folder in downloaded for item in folder.rglob("*") if item.is_file())
+        if size and not quiet and not message_box(
+                f"要把下载好的识别模型也删掉吗？占用 {size / 1e9:.1f} GB。\n\n"
+                "以后还打算安装的话，请点“否”，到时候不用重新下载。", question=True):
+            downloaded = []
+        for folder in [*downloaded, *(data / name for name in ("cache", "work", "tmp"))]:
+            shutil.rmtree(folder, ignore_errors=True)
         if not quiet:
             message_box(f"您的视频和设置保留在这个文件夹里：\n\n{data}\n\n以后重新安装可以接着用；不需要的话，直接删掉这个文件夹就行。")
     return 0
